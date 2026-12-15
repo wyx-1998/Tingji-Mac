@@ -4,39 +4,79 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>实时记录 · 听记</title>
-  <link rel="stylesheet" href="/static/style.css?v=17">
+  <link rel="stylesheet" href="/static/style.css?v=26">
 </head>
-<body>
+<body class="live-page">
   <header>
-    <h1><a href="/" class="brand">听记</a><span class="brand-sub">实时会议记录</span></h1>
+    <h1>
+      <a href="/" class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><line x1="4" y1="10" x2="4" y2="14"/><line x1="8" y1="7" x2="8" y2="17"/><line x1="12" y1="4" x2="12" y2="20"/><line x1="16" y1="7" x2="16" y2="17"/><line x1="20" y1="10" x2="20" y2="14"/></svg>
+        </span>
+        实时记录
+      </a>
+    </h1>
     <div class="header-right">
-      <a href="/" class="header-btn">← 返回首页</a>
+      <a href="/" class="header-btn">会议列表</a>
     </div>
   </header>
 
-  <main class="container">
-    <section class="live-card upload-card">
-      <h2>实时转录</h2>
-
+  <main class="live-shell">
+    <section class="live-top-panel">
       <div class="live-controls">
-        <label>
-          <span>会议标题</span>
-          <input id="live-title" type="text" placeholder="例如：产品周会">
-        </label>
-        <button id="live-start" class="primary">开始实时记录</button>
-        <button id="live-stop" class="hidden" disabled>停止并保存</button>
+        <input id="live-title" type="text" placeholder="会议标题（留空自动按时间命名）" aria-label="会议标题">
+        <button id="live-start" class="live-btn-start" type="button">开始记录</button>
+        <button id="live-stop" class="live-btn-stop hidden" type="button" disabled>停止保存</button>
       </div>
+      <div id="live-mode-bar" class="live-mode-bar hidden" role="radiogroup" aria-label="收音来源">
+        <button type="button" class="live-mode-btn active" data-mode="both" title="同时录制腾讯会议对方声音和自己的麦克风">双路（会议+麦）</button>
+        <button type="button" class="live-mode-btn" data-mode="system" title="仅录制电脑系统/腾讯会议输出声音">仅系统声</button>
+        <button type="button" class="live-mode-btn" data-mode="mic" title="仅录制本机麦克风（适合线下开会）">仅麦克风</button>
+      </div>
+      <div class="live-status-row">
+        <div class="live-status-left">
+          <span id="live-rec-dot" class="live-rec-dot"></span>
+          <span id="live-status-line" class="live-status">就绪 · 挂在腾讯会议旁即可开录</span>
+        </div>
+        <div id="live-timer" class="live-timer hidden">00:00</div>
+      </div>
+      <div id="live-meters" class="live-meters hidden">
+        <div class="meter-item" id="meter-sys-wrap">
+          <span class="meter-label">系统</span>
+          <div class="meter-track"><div id="meter-sys-fill" class="meter-fill meter-sys"></div></div>
+        </div>
+        <div class="meter-item" id="meter-mic-wrap">
+          <span class="meter-label">麦克风</span>
+          <div class="meter-track"><div id="meter-mic-fill" class="meter-fill meter-mic"></div></div>
+        </div>
+      </div>
+      <div id="live-perm-banner" class="live-perm-banner hidden">
+        <span id="live-perm-text"></span>
+        <button id="live-perm-btn" class="mini primary" type="button">打开系统设置</button>
+      </div>
+    </section>
 
-      <div id="live-status-line" class="live-status">就绪，点击「开始」授权麦克风</div>
-      <div id="live-timer" class="live-timer hidden">00:00</div>
-
+    <section class="live-stream-card">
+      <div class="live-stream-head">
+        <span>实时字幕流</span>
+        <button id="live-copy-btn" class="mini" type="button">复制字幕</button>
+      </div>
       <ul id="live-lines" class="live-lines">
-        <li class="live-placeholder">实时字幕会显示在这里</li>
+        <li class="live-placeholder">点击上方「开始记录」授权麦克风<br>开会时的实时语音会在这里逐句滚动</li>
       </ul>
+    </section>
+
+    <section class="live-notes-box">
+      <div id="live-notes-list" class="live-notes-list hidden"></div>
+      <div class="live-note-input-row">
+        <input id="live-note-input" type="text" placeholder="会中速记重点（回车添加，会后自动带入会议笔记）…" aria-label="会中速记">
+        <button id="live-note-add" class="mini" type="button">记一条</button>
+      </div>
     </section>
   </main>
 
+  <script src="/static/access.js?v=1"></script>
   <script src="/static/common.js?v=5"></script>
-  <script src="/static/live.js?v=12"></script>
+  <script src="/static/live.js?v=17"></script>
 </body>
 </html>

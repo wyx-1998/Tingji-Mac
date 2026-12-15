@@ -226,17 +226,32 @@ function renderTagFilter() {
   });
 }
 
+let historyKeyword = '';
+const historySearchInput = document.getElementById('history-search');
+if (historySearchInput) {
+  historySearchInput.addEventListener('input', () => {
+    historyKeyword = historySearchInput.value.trim().toLowerCase();
+    renderHistory();
+  });
+}
+
 function renderHistory() {
-  const items = activeTags.size === 0
+  let items = activeTags.size === 0
     ? allMeetings
     : allMeetings.filter(m => (m.tags || []).some(t => activeTags.has(t)));
+  if (historyKeyword) {
+    items = items.filter(m =>
+      (m.title || '').toLowerCase().includes(historyKeyword) ||
+      (m.tags || []).some(t => t.toLowerCase().includes(historyKeyword))
+    );
+  }
   historyList.innerHTML = '';
   if (!allMeetings.length) {
-    historyList.innerHTML = '<li class="meta" style="justify-content:center;color:#9ca3af;">暂无会议，上传第一段录音开始吧</li>';
+    historyList.innerHTML = '<li class="empty">暂无会议记录，点击上方「开始实时记录」或拖入录音开始</li>';
     return;
   }
   if (!items.length) {
-    historyList.innerHTML = '<li class="meta" style="justify-content:center;color:#9ca3af;">没有匹配所选标签的会议</li>';
+    historyList.innerHTML = '<li class="empty">没有匹配的会议记录</li>';
     return;
   }
   for (const m of items) historyList.appendChild(buildRow(m));

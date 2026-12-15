@@ -53,3 +53,4 @@ logs/
 
 # Internal-only docs (research, roadmap, planning — not for public repo)
 docs/internal/
+macos-widget/build/

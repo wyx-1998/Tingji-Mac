@@ -1,7 +1,23 @@
 [English](README.en.md) | 中文
 
-# 听记 (Tingji)
+# 听记 (Tingji) · macOS 会议伴生增强版
 
+> 基于开源项目 [baigong-ai/Tingji](https://github.com/baigong-ai/Tingji)（MIT License）深度二次开发，面向 **macOS + 腾讯会议 / 飞书会议外挂 AI 纪要** 场景重构。
+>
+> **新增核心能力（macOS Companion Edition）**：
+> - **原生 macOS 桌面挂件 + 独立主窗口**（`macos-widget/`，纯 Swift + AppKit / SwiftUI / WKWebView，无浏览器标签页依赖，支持一键启停本机服务）
+> - **系统音频 + 麦克风原生双路内录**（基于 `ScreenCaptureKit` + `AVAudioEngine` 软限幅混音，无需 BlackHole 虚拟声卡，不破坏蓝牙耳机与音量键，直接把腾讯会议对方发言 + 自己麦克风同步实时转写，带双路实时电平条）
+> - **腾讯会议双态自适应界面**：会中 **396px 右侧置顶伴生窄栏**（自动时间命名 + 实时字幕流 + 会中速记自动落盘）；会后一键展开 **宽屏双栏复盘**（左栏卡片化 AI 纪要与一键复制发群 + 右栏常驻逐字稿与按说话人筛选，点击 `[m:ss]` 时间戳跨栏回跳原话）
+> - **macOS 浅/深色自动跟随** + **实时流式引擎连接预热**（Apple Silicon MPS 稳态延迟 ~21ms / 块）与 WKWebView 16kHz 自动重采样
+>
+> **一键编译安装 macOS 桌面挂件**：
+> ```bash
+> bash macos-widget/build.sh
+> open "/Applications/听记挂件.app"
+> ```
+>
+> ---
+>
 > 本地会议录音转写与纪要：把录音丢进去，自动得到原文、整理稿和会议纪要。数据全程留在你自己的电脑上。
 >
 > **English**: Tingji is a local, offline meeting transcription & minutes tool — drop in a recording and get the raw transcript, a cleaned-up version, and structured meeting minutes, with speaker diarization. Nothing leaves your machine. See [README.en.md](README.en.md).

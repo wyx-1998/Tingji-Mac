@@ -3,76 +3,71 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>听记 · 让录音变成文字</title>
-  <link rel="stylesheet" href="/static/style.css?v=17">
+  <title>听记 · 本地 AI 会议纪要</title>
+  <link rel="stylesheet" href="/static/style.css?v=25">
 </head>
 <body>
   <header>
-    <h1><a href="/" class="brand">听记</a><span class="brand-sub">让录音变成可读的笔记</span></h1>
+    <h1>
+      <a href="/" class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><line x1="4" y1="10" x2="4" y2="14"/><line x1="8" y1="7" x2="8" y2="17"/><line x1="12" y1="4" x2="12" y2="20"/><line x1="16" y1="7" x2="16" y2="17"/><line x1="20" y1="10" x2="20" y2="14"/></svg>
+        </span>
+        听记
+      </a>
+      <span class="brand-sub">本地离线 · 会议伴生纪要</span>
+    </h1>
     <div class="header-right">
       <div id="access-info-slot" class="header-access hidden"></div>
       <button id="settings-btn" class="header-btn">设置</button>
     </div>
   </header>
+
   <main class="container">
     <div id="onboard-bar" class="onboard-bar hidden"></div>
 
-    <div class="steps">
-      <div class="step">
-        <span class="num">I.</span>
-        <div class="step-title">上传录音</div>
-        <div class="step-desc">拖入或选择音频文件，给它一个会议标题</div>
-      </div>
-      <div class="step">
-        <span class="num">II.</span>
-        <div class="step-title">校对原文</div>
-        <div class="step-desc">识别完成后双击任意一句修改错字，可顺手加入热词</div>
-      </div>
-      <div class="step">
-        <span class="num">III.</span>
-        <div class="step-title">一键整理</div>
-        <div class="step-desc">点「开始整理」生成会议纪要、决议与待办</div>
-      </div>
-    </div>
-
-    <section class="source-pick">
-      <a class="source-tab active" href="/">
-        <span class="source-icon">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
-        </span>
-        上传录音转写
-      </a>
-      <a class="source-tab" href="/live">
-        <span class="source-icon">
+    <!-- 顶部双行动区：实时伴生记录 + 紧凑导入录音 -->
+    <section class="home-actions">
+      <a class="live-launch-card" href="/live">
+        <div class="live-launch-top">
+          <span class="live-pill"><span class="live-dot"></span> 实时伴生</span>
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
-        </span>
-        实时记录
-        <span class="source-sub">会议中直播</span>
+        </div>
+        <div>
+          <div class="live-launch-title">开始实时记录</div>
+          <div class="live-launch-desc">挂在腾讯会议右侧实时出字幕与速记，会后自动生成 AI 纪要与待办</div>
+        </div>
       </a>
+
+      <div class="upload-card">
+        <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="选择或拖入音频文件">
+          <svg class="upload-icon" width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+            <polyline points="17 8 12 3 7 8"/>
+            <line x1="12" y1="3" x2="12" y2="15"/>
+          </svg>
+          <p>拖入或选择录音文件（支持批量）</p>
+          <p class="hint">wav · mp3 · m4a · aac · flac · ogg · opus</p>
+          <input id="file-input" type="file" accept="audio/*,.m4a,.aac,.opus" multiple hidden>
+        </div>
+        <ul id="queue" class="queue-list hidden"></ul>
+        <div class="form-row">
+          <span id="upload-hint" class="hint">本地 FunASR 离线识别，数据不出电脑</span>
+          <button id="submit-btn" disabled>开始转录</button>
+        </div>
+        <div id="error" class="error hidden"></div>
+      </div>
     </section>
 
+    <!-- 首屏直达：历史会议库 -->
     <section class="upload-card">
-      <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="选择或拖入音频文件">
-        <svg class="upload-icon" width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <rect x="9" y="3" width="6" height="11" rx="3"/>
-          <path d="M5 11a7 7 0 0 0 14 0"/>
-          <line x1="12" y1="18" x2="12" y2="21"/>
-          <line x1="8" y1="21" x2="16" y2="21"/>
-        </svg>
-        <p>拖拽音频文件到此处，或点击选择</p>
-        <p class="hint">支持一次选多个文件批量转录 · wav · mp3 · m4a · aac · flac · ogg · opus</p>
-        <input id="file-input" type="file" accept="audio/*,.m4a,.aac,.opus" multiple hidden>
+      <div class="history-head">
+        <h2>历史会议</h2>
+        <div class="history-tools">
+          <input id="history-search" class="history-search" type="text" placeholder="搜索会议标题…" aria-label="搜索历史会议">
+          <button id="trash-btn" class="mini trash-btn" type="button">回收站</button>
+        </div>
       </div>
-      <ul id="queue" class="queue-list hidden"></ul>
-      <div class="form-row">
-        <span id="upload-hint" class="hint">每个文件可在下方改名；多个文件会并行转录（识别按队列依次进行）。</span>
-        <button id="submit-btn" disabled>开始转录</button>
-      </div>
-      <div id="error" class="error hidden"></div>
-    </section>
-
-    <section class="upload-card">
-      <h2>历史会议 <button id="trash-btn" class="mini trash-btn" type="button">回收站</button></h2>
       <div id="tag-filter" class="tag-filter hidden"></div>
       <ul id="history" class="history-list"></ul>
     </section>
@@ -135,14 +130,14 @@
       </div>
 
       <div class="spanel" data-spanel="hotwords">
-        <p class="hint">每行一个热词（短语效果最好：人名 / 地名 / 专业术语）。保存后下次识别自动加载，提升相关词的准确率。手动纠正句子时也可勾选「加入热词」。</p>
+        <p class="hint">每行一个热词（短语效果最好：人名 / 地名 / 专业术语）。保存后下次识别自动加载，提升相关词的准确率。</p>
         <textarea id="hotwords-text" rows="10" placeholder="例如：&#10;听记&#10;FunASR&#10;Paraformer"></textarea>
         <div id="hotwords-result" class="settings-result"></div>
         <div class="modal-actions"><button id="hotwords-save-btn" class="primary" type="button">保存热词</button></div>
       </div>
 
       <div class="spanel" data-spanel="templates">
-        <p class="hint">整理前选一个模板，决定整理与总结的侧重点。选中后可在下面编辑字段：会议背景、常用词语（让模型按这些词纠正识别错误的人名/术语）、总结方向、内容、框架。内置 普通会议 / 周会 / 访谈采访 / 项目管理 作参考，可改可加。</p>
+        <p class="hint">整理前选一个模板，决定整理与总结的侧重点。内置 普通会议 / 周会 / 访谈采访 / 项目管理，可改可加。</p>
         <div class="tpl-list-row">
           <select id="tpl-select" aria-label="选择模板"></select>
           <button id="tpl-new-btn" class="mini" type="button">新建</button>
@@ -208,6 +203,6 @@
 
   <script src="/static/access.js?v=1"></script>
   <script src="/static/common.js?v=5"></script>
-  <script src="/static/app.js?v=24"></script>
+  <script src="/static/app.js?v=25"></script>
 </body>
 </html>

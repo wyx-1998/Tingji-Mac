@@ -741,7 +741,10 @@ async def get_audio(meeting_id: str):
     data = storage.get_meeting(meeting_id)
     if data is None:
         raise HTTPException(404)
-    audio_path = storage.meeting_dir(meeting_id) / data["meta"]["audio_file"]
+    audio_file = (data.get("meta") or {}).get("audio_file")
+    if not audio_file:
+        raise HTTPException(404)
+    audio_path = storage.meeting_dir(meeting_id) / audio_file
     if not audio_path.exists():
         raise HTTPException(404)
     return FileResponse(audio_path)
@@ -1594,7 +1597,9 @@ async def realtime_ws(ws: WebSocket, meeting_id: str):
         sess = {"engine": engine, "task_id": live_task_id, "seen": 0,
                 "last_feed_at": time.time(), "grace_task": None}
         _live_sessions[meeting_id] = sess
+        await _send({"type": "status", "message": "正在预热本地实时语音引擎（约 2 秒）…"})
         await engine.start(stream.load_hotwords(), config.asr.stream_language or None)
+        await _send({"type": "ready"})
 
     parked = False
     try:

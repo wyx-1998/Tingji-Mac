@@ -66,11 +66,41 @@ function topicAt(sec) {
   }
   return null;
 }
-// 跳到原句：切原文 tab + seek + 高亮滚动（笔记/时间戳 chip 共用）
+// 宽屏双栏判断（与 meeting.css @media (min-width: 920px) 对齐）
+let activeSpeakerFilter = null; // null = 全部，数字 = 仅看该说话人
+
+function isDualPaneMode() {
+  const bodyEl = document.getElementById('meeting-body');
+  return window.innerWidth >= 920 && bodyEl && !bodyEl.classList.contains('compare-full');
+}
+
+function syncLayoutMode() {
+  const wide = window.innerWidth >= 920;
+  document.body.classList.toggle('is-dual-pane', wide);
+  const bodyEl = document.getElementById('meeting-body');
+  if (!bodyEl) return;
+  const activeTabBtn = document.querySelector('.tab-btn.active');
+  const activeTab = activeTabBtn ? activeTabBtn.dataset.tab : 'summary';
+  bodyEl.classList.toggle('compare-full', activeTab === 'compare');
+  // 从窄屏切到宽屏时，若当前停在 raw tab，自动切回 summary 作为左栏
+  if (wide && activeTab === 'raw') {
+    const sumBtn = document.querySelector('.tab-btn[data-tab="summary"]');
+    if (sumBtn) sumBtn.click();
+  }
+}
+
+window.addEventListener('resize', syncLayoutMode);
+
+// 跳到原句：宽屏双栏保留左栏纪要不动，直接高亮滚动右栏原文；窄屏才切原文 tab
 function jumpToSentence(idx, seek) {
   if (seek && allSentences[idx]) seekToSec(allSentences[idx].start / 1000);
-  const rawTab = document.querySelector('.tab-btn[data-tab="raw"]');
-  if (rawTab && !document.getElementById('tab-raw').classList.contains('active')) rawTab.click();
+  if (activeSpeakerFilter !== null && allSentences[idx] && Number(allSentences[idx].spk) !== activeSpeakerFilter) {
+    setSpeakerFilter(null);
+  }
+  if (!isDualPaneMode()) {
+    const rawTab = document.querySelector('.tab-btn[data-tab="raw"]');
+    if (rawTab && !document.getElementById('tab-raw').classList.contains('active')) rawTab.click();
+  }
   const line = document.querySelector(`#transcript .transcript-line[data-idx="${idx}"]`);
   if (line) {
     if (activeLine && activeLine !== line) activeLine.classList.remove('active');
@@ -137,17 +167,91 @@ function summaryLineToItem(line) {
 }
 function renderSummaryJson(d) {
   if (!d) return '<p class="empty-state">（暂无总结）</p>';
-  const section = (title, items) => {
+  const section = (title, items, cls) => {
     if (!items || !items.length) return '';
     const lis = items.map(x => `<li>${summaryItemHtml(x)}</li>`).join('');
-    return `<div class="sum-section"><h4>${title}</h4><ul>${lis}</ul></div>`;
+    return `<div class="sum-section ${cls}"><h4>${title}</h4><ul>${lis}</ul></div>`;
   };
-  let html = '';
-  if (d.summary) html += `<p class="sum-overview">${escapeHtml(applySpkToText(d.summary))}</p>`;
-  html += section('决议', d.decisions);
-  html += section('待办', d.action_items);
-  html += section('待讨论', d.open_questions);
-  return html || '<p class="empty-state">（暂无总结）</p>';
+  let html = '<div class="sum-cards">';
+  if (d.summary) {
+    html += `<div class="sum-overview-card"><div class="sum-overview-label">核心概览</div><p class="sum-overview">${escapeHtml(applySpkToText(d.summary))}</p></div>`;
+  }
+  html += section('关键决议', d.decisions, 'sec-decisions');
+  html += section('待办事项', d.action_items, 'sec-actions');
+  html += section('待讨论问题', d.open_questions, 'sec-questions');
+  html += '</div>';
+  return (d.summary || (d.decisions && d.decisions.length) || (d.action_items && d.action_items.length) || (d.open_questions && d.open_questions.length))
+    ? html : '<p class="empty-state">（暂无总结）</p>';
+}
+
+function buildCopyMinutesText() {
+  const title = document.getElementById('m-title').textContent || '会议纪要';
+  const lines = [`# ${title}`];
+  if (currentSummaryJson) {
+    if (currentSummaryJson.summary) {
+      lines.push('', '## 核心概览', applySpkToText(currentSummaryJson.summary));
+    }
+    const fmtList = (heading, arr, prefix) => {
+      if (!arr || !arr.length) return;
+      lines.push('', `## ${heading}`);
+      for (const item of arr) {
+        const text = typeof item === 'string' ? item : (item.text || '');
+        lines.push(`${prefix}${applySpkToText(text)}`);
+      }
+    };
+    fmtList('关键决议', currentSummaryJson.decisions, '- ');
+    fmtList('待办事项', currentSummaryJson.action_items, '- [ ] ');
+    fmtList('待讨论问题', currentSummaryJson.open_questions, '- ');
+  } else if (currentSummary) {
+    lines.push('', applySpeakerNamesToMd(currentSummary));
+  } else if (currentProcessed) {
+    lines.push('', applySpeakerNamesToMd(currentProcessed));
+  } else if (allSentences.length) {
+    lines.push('', ...allSentences.map(s => `[${fmtTs(s.start)}] ${spkLabel(s.spk)}：${s.text}`));
+  }
+  if (meetingNotes.length) {
+    lines.push('', '## 个人笔记');
+    for (const n of meetingNotes) lines.push(`- ${n.text}`);
+  }
+  return lines.join('\n').trim();
+}
+
+const copyMinutesBtn = document.getElementById('copy-minutes-btn');
+if (copyMinutesBtn) {
+  copyMinutesBtn.addEventListener('click', async () => {
+    const text = buildCopyMinutesText();
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+    }
+    copyMinutesBtn.textContent = '✓ 已复制';
+    copyMinutesBtn.classList.add('copied');
+    setTimeout(() => {
+      copyMinutesBtn.textContent = '复制纪要';
+      copyMinutesBtn.classList.remove('copied');
+    }, 1800);
+  });
+}
+
+// 时间轴折叠控制（窄边栏默认收起省空间，宽屏默认展开）
+const timelinesBox = document.getElementById('timelines-box');
+const timelinesToggleBtn = document.getElementById('timelines-toggle-btn');
+function setTimelinesCollapsed(collapsed) {
+  if (!timelinesBox || !timelinesToggleBtn) return;
+  timelinesBox.classList.toggle('collapsed', collapsed);
+  timelinesToggleBtn.textContent = collapsed ? '展开时间轴' : '收起时间轴';
+}
+if (timelinesToggleBtn) {
+  setTimelinesCollapsed(window.innerWidth < 720);
+  timelinesToggleBtn.addEventListener('click', () => {
+    setTimelinesCollapsed(!timelinesBox.classList.contains('collapsed'));
+  });
 }
 
 audioPlayer.src = `/api/meetings/${meetingId}/audio`;
@@ -160,6 +264,7 @@ document.querySelectorAll('.tab-btn').forEach(btn => {
     document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
     btn.classList.add('active');
     document.getElementById(`tab-${btn.dataset.tab}`).classList.add('active');
+    syncLayoutMode();
     activeLine = null;
     lastIdx = -1;
     doSearch(document.getElementById('search-input').value);
@@ -332,9 +437,10 @@ audioPlayer.addEventListener('timeupdate', () => {
   const ms = audioPlayer.currentTime * 1000;
   highlightTimelineSpeaker(ms);
   highlightTopic(ms);
-  if (document.getElementById('tab-raw').classList.contains('active')) {
+  if (isDualPaneMode() || document.getElementById('tab-raw').classList.contains('active')) {
     highlightSentence(ms);
-  } else if (document.getElementById('tab-compare').classList.contains('active')) {
+  }
+  if (document.getElementById('tab-compare').classList.contains('active')) {
     highlightCompare(ms);
   } else if (document.getElementById('tab-processed').classList.contains('active')) {
     highlightProcSegment(ms);
@@ -585,8 +691,16 @@ function renderAll() {
   } else {
     procEl.innerHTML = renderProcessedSegments(currentProcessed, allSentences);
   }
-  document.getElementById('summary-md').innerHTML = currentSummaryJson ? renderSummaryJson(currentSummaryJson) : renderMd(currentSummary);
+  const sumEl = document.getElementById('summary-md');
+  if (!currentSummaryJson && !currentSummary && currentStatus === 'asr_done') {
+    sumEl.innerHTML = `<div class="empty-cta"><p class="empty-state">语音转写已完成，点击一键生成结构化 AI 会议纪要、决议与待办</p><button class="primary start-polish-btn">一键生成 AI 纪要</button></div>`;
+    sumEl.querySelector('.start-polish-btn').addEventListener('click', openPolishSetup);
+  } else {
+    sumEl.innerHTML = currentSummaryJson ? renderSummaryJson(currentSummaryJson) : renderMd(currentSummary);
+  }
   renderNotesSection();
+  applySpeakerFilterToTranscript();
+  syncLayoutMode();
   // 对照视图：左原文逐句，右整理段独立；hover 跨栏关键词定位
   const cmp = renderCompare(currentProcessed, allSentences);
   document.getElementById('compare-raw-body').innerHTML = cmp.rawHtml;
@@ -733,17 +847,55 @@ document.getElementById('sum-edit-btn').addEventListener('click', () => {
   if (first) first.focus();
 });
 
+function applySpeakerFilterToTranscript() {
+  const lines = document.querySelectorAll('#transcript .transcript-line');
+  for (const line of lines) {
+    const idx = Number(line.dataset.idx);
+    const s = allSentences[idx];
+    const hide = activeSpeakerFilter !== null && s && Number(s.spk) !== activeSpeakerFilter;
+    line.classList.toggle('spk-filtered-out', hide);
+  }
+  document.querySelectorAll('#speakers-bar .spk-chip').forEach(ch => {
+    ch.classList.toggle('filter-active', activeSpeakerFilter !== null && Number(ch.dataset.spk) === activeSpeakerFilter);
+  });
+  const badge = document.getElementById('spk-filter-badge');
+  if (badge) {
+    if (activeSpeakerFilter !== null) {
+      badge.textContent = `只看：${spkLabel(activeSpeakerFilter)} ×`;
+      badge.classList.remove('hidden');
+    } else {
+      badge.classList.add('hidden');
+    }
+  }
+}
+
+function setSpeakerFilter(spk) {
+  activeSpeakerFilter = (activeSpeakerFilter === spk) ? null : spk;
+  applySpeakerFilterToTranscript();
+}
+
+const spkFilterBadge = document.getElementById('spk-filter-badge');
+if (spkFilterBadge) {
+  spkFilterBadge.addEventListener('click', () => setSpeakerFilter(null));
+}
+
 function renderSpeakersBar(count) {
   const bar = document.getElementById('speakers-bar');
   bar.innerHTML = '<span class="label">说话人</span>';
   for (let i = 0; i < count; i++) {
     const chip = document.createElement('span');
-    chip.className = `spk-chip ${spkClass(i)}`;
+    chip.className = `spk-chip ${spkClass(i)}${activeSpeakerFilter === i ? ' filter-active' : ''}`;
     chip.dataset.spk = i;
-    chip.innerHTML = `${escapeHtml(spkLabel(i))} <span class="edit">改名</span>`;
-    chip.addEventListener('click', () => {
+    chip.title = '单击筛选只看 TA 的发言，点 ✎ 改名';
+    chip.innerHTML = `<span class="spk-name">${escapeHtml(spkLabel(i))}</span><span class="edit" title="重命名说话人">✎</span>`;
+    chip.addEventListener('click', (e) => {
       if (mergeMode) { onMergeChipClick(i, chip); return; }
-      editSpeaker(i);
+      if (e.target.closest('.edit')) {
+        e.stopPropagation();
+        editSpeaker(i);
+        return;
+      }
+      setSpeakerFilter(i);
     });
     bar.appendChild(chip);
   }

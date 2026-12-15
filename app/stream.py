@@ -89,6 +89,23 @@ class FunASRStreamEngine(StreamEngine):
         if hotwords:
             # FunASR streaming expects space-separated characters.
             self._hotword_str = "\n".join(" ".join(list(w)) for w in hotwords)
+        # 提前加载并预热首帧（MPS 首次编译 ~1s），避免用户开口后等待
+        await asyncio.to_thread(self._warmup)
+
+    def _warmup(self):
+        model = self._load_model()
+        try:
+            dummy = np.zeros(CHUNK_STRIDE, dtype=np.float32)
+            model.generate(
+                input=dummy,
+                cache={},
+                is_final=False,
+                chunk_size=CHUNK_SIZE,
+                encoder_chunk_look_back=4,
+                decoder_chunk_look_back=1,
+            )
+        except Exception as e:
+            log.warning("streaming warmup skipped: %s", e)
 
     def _load_model(self):
         if self._model is None:

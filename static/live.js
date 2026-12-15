@@ -17,8 +17,185 @@ let pendingStop = false;       // 断线中点了停止：重连成功后补发 
 const RECONNECT_DELAYS_S = [1, 2, 4, 8, 16, 30];
 const RECONNECT_MAX_MS = 10 * 60 * 1000;  // 与服务端宽限期对齐
 const origTitle = document.title;
+const liveNotesQueue = []; // { ts, text, synced }
+const hasNativeAudio = !!(window.__tingjiNativeAudio && window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.tingjiAudio);
+let captureMode = hasNativeAudio ? "both" : "mic";
+let usingNativeCapture = false;
 
 const $ = (id) => document.getElementById(id);
+
+function setModeButtonsDisabled(disabled) {
+  document.querySelectorAll(".live-mode-btn").forEach(b => { b.disabled = disabled; });
+}
+
+if (hasNativeAudio && $("live-mode-bar")) {
+  $("live-mode-bar").classList.remove("hidden");
+  document.querySelectorAll(".live-mode-btn").forEach(btn => {
+    btn.addEventListener("click", () => {
+      if (btn.disabled) return;
+      captureMode = btn.dataset.mode || "both";
+      document.querySelectorAll(".live-mode-btn").forEach(b => b.classList.toggle("active", b === btn));
+    });
+  });
+}
+
+if ($("live-perm-btn")) {
+  $("live-perm-btn").addEventListener("click", () => {
+    if (hasNativeAudio) {
+      window.webkit.messageHandlers.tingjiAudio.postMessage({ action: "openScreenPermission" });
+    }
+  });
+}
+
+function showPermBanner(msg, showBtn) {
+  const bar = $("live-perm-banner");
+  if (!bar) return;
+  if (!msg) { bar.classList.add("hidden"); return; }
+  $("live-perm-text").textContent = msg;
+  $("live-perm-btn").classList.toggle("hidden", !showBtn);
+  bar.classList.remove("hidden");
+}
+
+function updateMeters(sysPeak, micPeak) {
+  const sysFill = $("meter-sys-fill");
+  const micFill = $("meter-mic-fill");
+  if (sysFill) sysFill.style.width = `${Math.min(100, Math.round(sysPeak * 260))}%`;
+  if (micFill) micFill.style.width = `${Math.min(100, Math.round(micPeak * 260))}%`;
+  const dot = $("live-rec-dot");
+  if (dot) {
+    const peak = Math.max(sysPeak, micPeak);
+    dot.style.transform = `scale(${(1 + Math.min(0.65, peak * 3.5)).toFixed(2)})`;
+  }
+}
+
+// 原生 macOS 采集器回调（100ms 一次 16kHz Int16 PCM Base64 + 双路电平）
+window.__onNativeAudioStarted = (mode) => {
+  showPermBanner("", false);
+  const meters = $("live-meters");
+  if (meters) {
+    meters.classList.remove("hidden");
+    $("meter-sys-wrap").classList.toggle("hidden", mode === "mic");
+    $("meter-mic-wrap").classList.toggle("hidden", mode === "system");
+  }
+  $("live-start").classList.add("hidden");
+  $("live-stop").classList.remove("hidden");
+  $("live-stop").disabled = false;
+  $("live-timer").classList.remove("hidden");
+  setModeButtonsDisabled(true);
+  startTime = Date.now();
+  timerInterval = setInterval(updateTimer, 1000);
+  setRecordingIndicator(true);
+  const label = mode === "both" ? "双路内录中（腾讯会议+麦克风）" : (mode === "system" ? "系统声音内录中" : "麦克风录音中");
+  setStatus(label);
+};
+
+window.__onNativeAudioChunk = (b64, sysPeak, micPeak) => {
+  updateMeters(sysPeak || 0, micPeak || 0);
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  ws.send(bytes.buffer);
+};
+
+window.__onNativeAudioError = (msg, needsScreenPerm) => {
+  setStatus(msg);
+  showPermBanner(msg, !!needsScreenPerm);
+  cleanupAudio();
+  $("live-start").disabled = false;
+  $("live-start").classList.remove("hidden");
+  $("live-stop").classList.add("hidden");
+  setModeButtonsDisabled(false);
+  if (ws) {
+    try { ws.close(); } catch {}
+    ws = null;
+  }
+};
+
+function defaultLiveTitle() {
+  const d = new Date();
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())} 会议`;
+}
+
+if ($("live-title") && !$("live-title").value.trim()) {
+  $("live-title").value = defaultLiveTitle();
+}
+
+function setRecordingIndicator(on) {
+  const dot = $("live-rec-dot");
+  if (dot) dot.classList.toggle("recording", on);
+}
+
+async function syncPendingLiveNotes() {
+  if (!meetingId) return;
+  for (const item of liveNotesQueue) {
+    if (item.synced) continue;
+    item.synced = true;
+    const prefix = item.ts ? `[${item.ts}] ` : "";
+    try {
+      await fetch(`/api/meetings/${meetingId}/notes`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: `${prefix}${item.text}`, anchor: null }),
+      });
+    } catch {
+      item.synced = false;
+    }
+  }
+}
+
+function renderLiveNotes() {
+  const box = $("live-notes-list");
+  if (!box) return;
+  if (!liveNotesQueue.length) {
+    box.classList.add("hidden");
+    return;
+  }
+  box.classList.remove("hidden");
+  box.innerHTML = liveNotesQueue.map(n =>
+    `<div class="live-note-chip"><span class="ts">${escapeHtml(n.ts || "速记")}</span><span>${escapeHtml(n.text)}</span></div>`
+  ).join("");
+  box.scrollTop = box.scrollHeight;
+}
+
+function addLiveNote() {
+  const input = $("live-note-input");
+  if (!input) return;
+  const text = input.value.trim();
+  if (!text) return;
+  const ts = startTime ? formatTimer(Date.now() - startTime) : "";
+  liveNotesQueue.push({ ts, text, synced: false });
+  input.value = "";
+  renderLiveNotes();
+  syncPendingLiveNotes();
+}
+
+if ($("live-note-add")) $("live-note-add").addEventListener("click", addLiveNote);
+if ($("live-note-input")) {
+  $("live-note-input").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.isComposing) {
+      e.preventDefault();
+      addLiveNote();
+    }
+  });
+}
+
+if ($("live-copy-btn")) {
+  $("live-copy-btn").addEventListener("click", async () => {
+    const lines = [...document.querySelectorAll("#live-lines .live-line:not(.live-placeholder)")].map(li => {
+      const ts = li.querySelector(".live-ts")?.textContent || "";
+      const tx = li.querySelector(".live-text")?.textContent || "";
+      return ts ? `${ts} ${tx}` : tx;
+    }).filter(Boolean);
+    const out = lines.join("\n");
+    if (!out) return;
+    try { await navigator.clipboard.writeText(out); } catch {}
+    const btn = $("live-copy-btn");
+    btn.textContent = "✓ 已复制";
+    setTimeout(() => { btn.textContent = "复制字幕"; }, 1600);
+  });
+}
 
 // escapeHtml 见 static/common.js
 // v0.7：增强模式（GPU sidecar）暂不提供，实时页只保留标准模式，引擎选择器已移除。
@@ -46,7 +223,8 @@ function appendSentence(s) {
 
   const li = document.createElement("li");
   li.className = "live-line";
-  li.innerHTML = `<span class="live-text">${escapeHtml(s.text)}</span>`;
+  const tsStr = startTime ? formatTimer(Date.now() - startTime) : "";
+  li.innerHTML = `${tsStr ? `<span class="live-ts">${tsStr}</span>` : ""}<span class="live-text">${escapeHtml(s.text)}</span>`;
   ul.appendChild(li);
   ul.scrollTop = ul.scrollHeight;
 }
@@ -81,7 +259,11 @@ function attachWsHandlers(sock) {
   sock.onmessage = (ev) => {
     let d;
     try { d = JSON.parse(ev.data); } catch (e) { return; }  // B6: 畸形帧忽略，不抛
-    if (d.type === "sentence") {
+    if (d.type === "status") {
+      setStatus(d.message || "正在准备…");
+    } else if (d.type === "ready") {
+      setStatus("正在实时记录 · 请说话");
+    } else if (d.type === "sentence") {
       clearPartial();
       appendSentence(d);
     } else if (d.type === "partial") {
@@ -183,6 +365,7 @@ async function start() {
     });
     const data = await r.json();
     meetingId = data.meeting_id;
+    syncPendingLiveNotes();
   } catch (e) {
     setStatus("创建会议失败：" + e.message);
     $("live-start").disabled = false;
@@ -194,6 +377,15 @@ async function start() {
   attachWsHandlers(ws);
 
   ws.onopen = async () => {
+    showPermBanner("", false);
+    if (hasNativeAudio) {
+      usingNativeCapture = true;
+      setStatus(captureMode === "mic" ? "正在启动麦克风…" : "正在启动系统音频内录（首次需授权）…");
+      window.webkit.messageHandlers.tingjiAudio.postMessage({ action: "start", mode: captureMode });
+      return;
+    }
+
+    usingNativeCapture = false;
     setStatus("连接成功，正在请求麦克风…");
     try {
       mediaStream = await navigator.mediaDevices.getUserMedia({
@@ -210,16 +402,55 @@ async function start() {
       return;
     }
 
-    audioCtx = new AudioContext({ sampleRate: 16000 });
+    // 兼容 macOS WKWebView/Safari：按真实采样率实时线性重采样到 16000Hz Int16 PCM
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+    if (audioCtx.state === "suspended") {
+      try { await audioCtx.resume(); } catch {}
+    }
+    const inputRate = audioCtx.sampleRate || 16000;
+    const targetRate = 16000;
     const src = audioCtx.createMediaStreamSource(mediaStream);
     proc = audioCtx.createScriptProcessor(4096, 1, 1);
+    let lastMeterAt = 0;
     proc.onaudioprocess = (e) => {
       // 断线重连期间保持实时语义：不缓存断线期间的音频，恢复后从新内容继续
       if (!ws || ws.readyState !== WebSocket.OPEN) return;
       const floats = e.inputBuffer.getChannelData(0);
-      const out = new Int16Array(floats.length);
-      for (let i = 0; i < floats.length; i++) {
-        out[i] = Math.max(-32768, Math.min(32767, Math.round(floats[i] * 32768)));
+
+      // 轻量实时收音反馈（每 250ms 测一次峰值）
+      const now = Date.now();
+      if (now - lastMeterAt > 250) {
+        lastMeterAt = now;
+        let peak = 0;
+        for (let i = 0; i < floats.length; i += 16) {
+          const v = Math.abs(floats[i]);
+          if (v > peak) peak = v;
+        }
+        const dot = $("live-rec-dot");
+        if (dot) {
+          const scale = 1 + Math.min(0.65, peak * 3.5);
+          dot.style.transform = `scale(${scale.toFixed(2)})`;
+        }
+      }
+
+      let pcmFloat = floats;
+      if (inputRate !== targetRate) {
+        const ratio = inputRate / targetRate;
+        const outLen = Math.max(1, Math.floor(floats.length / ratio));
+        pcmFloat = new Float32Array(outLen);
+        for (let i = 0; i < outLen; i++) {
+          const pos = i * ratio;
+          const idx = Math.floor(pos);
+          const frac = pos - idx;
+          const s0 = floats[idx] || 0;
+          const s1 = floats[Math.min(idx + 1, floats.length - 1)] || s0;
+          pcmFloat[i] = s0 + (s1 - s0) * frac;
+        }
+      }
+
+      const out = new Int16Array(pcmFloat.length);
+      for (let i = 0; i < pcmFloat.length; i++) {
+        out[i] = Math.max(-32768, Math.min(32767, Math.round(pcmFloat[i] * 32768)));
       }
       ws.send(out.buffer);
     };
@@ -232,15 +463,24 @@ async function start() {
     $("live-timer").classList.remove("hidden");
     startTime = Date.now();
     timerInterval = setInterval(updateTimer, 1000);
-    setStatus("正在实时记录…");
+    setRecordingIndicator(true);
+    setStatus(inputRate !== targetRate ? `已连接（${inputRate}Hz→16kHz），等待引擎就绪…` : "已连接，正在预热实时引擎…");
   };
 }
 
 function cleanupAudio() {
+  if (usingNativeCapture && hasNativeAudio) {
+    try { window.webkit.messageHandlers.tingjiAudio.postMessage({ action: "stop" }); } catch {}
+    usingNativeCapture = false;
+  }
   if (proc) { proc.disconnect(); proc = null; }
   if (audioCtx) { audioCtx.close(); audioCtx = null; }
   if (mediaStream) { mediaStream.getTracks().forEach(t => t.stop()); mediaStream = null; }
   if (timerInterval) { clearInterval(timerInterval); timerInterval = null; }
+  if ($("live-meters")) $("live-meters").classList.add("hidden");
+  updateMeters(0, 0);
+  setModeButtonsDisabled(false);
+  setRecordingIndicator(false);
 }
 
 function stop() {
