@@ -4,44 +4,59 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title id="m-page-title">会议 · 听记</title>
-  <link rel="stylesheet" href="/static/style.css?v=25">
-  <link rel="stylesheet" href="/static/meeting.css?v=25">
+  <link rel="stylesheet" href="/static/style.css?v=28">
+  <link rel="stylesheet" href="/static/meeting.css?v=28">
 </head>
 <body>
-  <header>
-    <div class="header-title-wrap">
-      <a href="/" class="back-link" title="返回会议列表" aria-label="返回会议列表">
-        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <header class="top-chrome">
+    <div class="chrome-left">
+      <span class="chrome-vsep" aria-hidden="true"></span>
+      <a href="/" class="chrome-icon-btn" title="返回会议列表" aria-label="返回会议列表">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <polyline points="15 18 9 12 15 6"/>
         </svg>
       </a>
-      <h1><a href="/" class="brand">听记</a></h1>
-      <span class="header-sep" aria-hidden="true">/</span>
-      <span id="m-title" class="header-doc-title">会议</span>
+      <span class="chrome-crumb">会议详情</span>
     </div>
-    <div class="header-right">
+    <div class="chrome-right">
       <div id="access-info-slot" class="header-access hidden"></div>
-      <button id="copy-minutes-btn" class="copy-minutes-btn" type="button" title="一键复制结构化纪要发群">复制纪要</button>
-      <button id="retry-btn" class="retry-btn hidden">开始整理</button>
-      <button id="resume-btn" class="retry-btn hidden">恢复任务</button>
-      <div class="export-row">
-        <select id="export-format" aria-label="导出格式">
-          <option value="minutes">纪要 .md</option>
-          <option value="minutes_docx">纪要 .docx</option>
-          <option value="md">整理版 .md</option>
-          <option value="docx">整理版 .docx</option>
-          <option value="txt">原文 .txt</option>
-          <option value="srt">字幕 .srt</option>
-        </select>
-        <button id="export-btn" class="mini">导出</button>
+      <button class="chrome-icon-btn native-only" data-win-action="toggleMode" type="button" title="展开宽屏双栏复盘" aria-label="切换宽窄模式">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+      </button>
+      <button class="chrome-icon-btn native-only" data-win-action="togglePin" type="button" title="窗口置顶" aria-label="窗口置顶">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>
+      </button>
+      <button class="chrome-icon-btn" data-menu-toggle="meeting-more-menu" type="button" title="导出 / 整理 / 日志 / 设置" aria-label="更多操作">
+        <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/></svg>
+      </button>
+      <div id="meeting-more-menu" class="chrome-popover hidden">
+        <button id="retry-btn" class="chrome-pop-item hidden" type="button">开始整理</button>
+        <button id="resume-btn" class="chrome-pop-item hidden" type="button">恢复任务</button>
+        <div class="chrome-pop-sep"></div>
+        <div class="chrome-pop-row export-row">
+          <select id="export-format" aria-label="导出格式">
+            <option value="minutes">纪要 .md</option>
+            <option value="minutes_docx">纪要 .docx</option>
+            <option value="md">整理版 .md</option>
+            <option value="docx">整理版 .docx</option>
+            <option value="txt">原文 .txt</option>
+            <option value="srt">字幕 .srt</option>
+          </select>
+          <button id="export-btn" class="mini" type="button">导出</button>
+        </div>
+        <div class="chrome-pop-sep"></div>
+        <button id="log-btn" class="chrome-pop-item" type="button">查看处理日志</button>
+        <button id="settings-btn" class="chrome-pop-item" type="button">模型与系统设置</button>
       </div>
-      <button id="log-btn" class="header-btn">日志</button>
-      <button id="settings-btn" class="header-btn">设置</button>
     </div>
   </header>
 
   <main class="meeting-main">
     <div class="meeting-meta">
+      <div class="meeting-doc-title-row">
+        <h1 id="m-title" class="meeting-doc-h1">会议</h1>
+        <button id="copy-minutes-btn" class="copy-minutes-btn" type="button" title="一键复制结构化纪要发群">复制纪要</button>
+      </div>
       <div class="meta-row">
         <span id="m-meta"></span>
         <div class="speaker-tools">
@@ -106,6 +121,10 @@
             <button id="note-add-free" class="mini" type="button">＋ 写笔记</button>
           </div>
           <div id="notes-list" class="notes-list hidden"></div>
+        </div>
+        <div id="live-draft-banner" class="live-draft-banner hidden">
+          <span class="live-draft-dot" aria-hidden="true"></span>
+          <span id="live-draft-text">当前展示会中实时纪要（初版），后台正在自动精转并生成终版纪要…</span>
         </div>
         <div id="sum-tools" class="md-tools hidden"><button id="sum-edit-btn" class="mini" type="button">编辑纪要</button></div>
         <div id="summary-md" class="rendered-md"></div>
@@ -255,7 +274,7 @@
 
   <script src="/static/access.js?v=1"></script>
   <script src="/static/marked.min.js?v=1"></script>
-  <script src="/static/common.js?v=5"></script>
-  <script src="/static/meeting.js?v=35"></script>
+  <script src="/static/common.js?v=6"></script>
+  <script src="/static/meeting.js?v=38"></script>
 </body>
 </html>

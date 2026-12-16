@@ -5,6 +5,7 @@ import re
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from openai import OpenAI
 
@@ -60,6 +61,27 @@ SUMMARIZE_PROMPT = """下面是一份整理后的会议记录，小节标题里�
 REDUCE_PROMPT = """下面是同一会议多个分段各自输出的会议纪要 JSON。请合并为一份统一的 JSON（同样结构：summary/decisions/action_items/open_questions，列表每条为 {{"text": "...", "ts": ["m:ss"]}}），去重并保留各条的 ts 时间标记，summary 给出综合概述。只输出 JSON 本身。
 
 {input}
+"""
+
+LIVE_MINUTES_PROMPT = """你是一位实时会议纪要助手。会议正在进行中，请根据「已有实时纪要」和「最新新增的实时字幕（及会中速记）」，增量更新一份简洁、准确、结构化的实时会议纪要。
+
+请输出**严格的 JSON**（不要 markdown 代码块、不要任何额外文字），结构必须是：
+{{"summary": "当前会议核心进展概述（1-3句）", "key_points": [{{"text": "重要讨论要点，简洁一句", "ts": ["1:20"]}}], "decisions": [{{"text": "已确定的结论或决策", "ts": ["2:10"]}}], "action_items": [{{"text": "待办事项（尽量括注负责人）", "ts": ["3:05"]}}], "open_questions": [{{"text": "待确认或有分歧的问题", "ts": []}}]}}
+
+规则：
+- 增量合并：保留已有纪要里的有效结论、要点与待办，去重并补充最新进展，不要把前面聊过的重要结论丢掉
+- 忠实于字幕内容，口语错字可结合上下文顺滑纠偏，严禁编造未出现的事实、人名或时间
+- 列表每条保持精炼（尽量 30 字以内），key_points 最多保留 8 条最核心的要点
+- ts 取自字幕行首的时间标记 [m:ss]，找不到就给 []；四个列表字段没有内容给 []
+- 如果有「会中速记」，说明是用户手动标记的重点，请优先融入对应条目
+
+会议标题：{title}
+
+已有实时纪要：
+{prev}
+
+{notes_block}最新新增字幕：
+{new_lines}
 """
 
 
@@ -272,9 +294,10 @@ def polish(sentences: list[dict], cfg: LLMConfig, on_log=None, on_progress=None,
     chunks = chunk_sentences(sentences, cfg.polish_chunk_minutes)
     ctx = _context_block(meeting_context) + (template_hint or "")
     _log("info", f"整理: 共 {len(chunks)} 段, 模型 {_model_name(cfg)}")
-    outputs = []
+    outputs = [None] * len(chunks)
     flagged = []
-    for i, chunk in enumerate(chunks):
+
+    def _polish_one(i: int, chunk: list[dict]):
         t0 = time.time()
         _log("info", f"整理第 {i+1}/{len(chunks)} 段 ...")
         src = format_chunk(chunk)
@@ -284,19 +307,43 @@ def polish(sentences: list[dict], cfg: LLMConfig, on_log=None, on_progress=None,
         except Exception as e:
             log.warning("polish chunk %d failed: %s", i + 1, e)
             _log("warn", f"第 {i+1} 段整理失败（{e}）, 保留原文")
-            outputs.append(format_chunk(chunk, mark_failed=True))
-            continue
+            return i, format_chunk(chunk, mark_failed=True), None
         sim = _similarity(src, out)
+        flag_item = None
         if sim >= POLISH_ECHO_THRESHOLD:
-            flagged.append((i + 1, sim))
+            flag_item = (i + 1, sim)
             _log("warn", f"第 {i+1}/{len(chunks)} 段整理稿与原文几乎一致（相似度 {sim:.0%}），疑似模型未实际整理")
-        outputs.append(out)
         _log("info", f"整理第 {i+1}/{len(chunks)} 段完成 ({time.time()-t0:.1f}s)")
-        if on_progress:
-            try:
-                on_progress((i + 1) / len(chunks))
-            except Exception:
-                pass
+        return i, out, flag_item
+
+    if cfg.mode == "api" and len(chunks) > 1:
+        done_count = 0
+        workers = min(3, len(chunks))
+        _log("info", f"API 模式开启 {workers} 路并发分段整理")
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [pool.submit(_polish_one, i, ch) for i, ch in enumerate(chunks)]
+            for fut in as_completed(futs):
+                idx, out, flag_item = fut.result()
+                outputs[idx] = out
+                if flag_item is not None:
+                    flagged.append(flag_item)
+                done_count += 1
+                if on_progress:
+                    try:
+                        on_progress(done_count / len(chunks))
+                    except Exception:
+                        pass
+    else:
+        for i, chunk in enumerate(chunks):
+            idx, out, flag_item = _polish_one(i, chunk)
+            outputs[idx] = out
+            if flag_item is not None:
+                flagged.append(flag_item)
+            if on_progress:
+                try:
+                    on_progress((i + 1) / len(chunks))
+                except Exception:
+                    pass
     _log("info", f"整理完成, 共 {len(chunks)} 段")
     if on_quality:
         try:
@@ -391,12 +438,16 @@ def _summary_items(v) -> list[dict]:
 def clean_summary_json(d: dict) -> dict:
     """summary.json 的规范化出口：解析与手动编辑（PUT /summary）共用，
     保证落盘结构一致、旧字符串条目向上兼容。"""
-    return {
+    out = {
         "summary": str(d.get("summary") or "").strip(),
         "decisions": _summary_items(d.get("decisions")),
         "action_items": _summary_items(d.get("action_items")),
         "open_questions": _summary_items(d.get("open_questions")),
     }
+    kp = _summary_items(d.get("key_points"))
+    if kp:
+        out["key_points"] = kp
+    return out
 
 
 def _item_text(item) -> str:
@@ -421,6 +472,8 @@ def summary_to_md(d: dict) -> str:
     parts = []
     if d.get("summary"):
         parts.append(f"## 概述\n\n{d['summary']}")
+    if d.get("key_points"):
+        parts.append("## 核心要点\n\n" + "\n".join(_lines(d["key_points"])))
     if d.get("decisions"):
         parts.append("## 决议\n\n" + "\n".join(_lines(d["decisions"])))
     if d.get("action_items"):
@@ -428,6 +481,52 @@ def summary_to_md(d: dict) -> str:
     if d.get("open_questions"):
         parts.append("## 待讨论\n\n" + "\n".join(_lines(d["open_questions"])))
     return "\n\n".join(parts)
+
+
+def update_live_minutes(
+    prev_minutes: dict | None,
+    new_sentences: list[dict],
+    notes: list[dict],
+    cfg: LLMConfig,
+    meeting_title: str = "",
+    on_log=None,
+) -> dict | None:
+    """会中滚动增量实时纪要：把上一版实时纪要 + 最新新增字幕 + 会中速记喂给 LLM，
+    返回与 summary.json 结构兼容的增量纪要字典。"""
+    def _log(level, msg):
+        if on_log:
+            try:
+                on_log(level, msg)
+            except Exception:
+                pass
+
+    lines = []
+    for s in new_sentences:
+        text = str(s.get("text") or "").strip()
+        if not text:
+            continue
+        start_s = (s.get("start") or 0) / 1000.0
+        lines.append(f"[{fmt_clock(start_s)}] {text}")
+    if not lines and not prev_minutes:
+        return None
+    new_lines_text = "\n".join(lines) if lines else "（本轮无新增字幕，请结合速记与已有内容微调）"
+
+    prev_text = json.dumps(prev_minutes, ensure_ascii=False) if prev_minutes else "（暂无，这是首次生成）"
+    notes_lines = [f"- {str(n.get('text') or '').strip()}" for n in (notes or []) if str(n.get("text") or "").strip()]
+    notes_block = ("用户会中速记：\n" + "\n".join(notes_lines[-20:]) + "\n\n") if notes_lines else ""
+
+    prompt = LIVE_MINUTES_PROMPT.format(
+        title=(meeting_title or "实时会议").strip(),
+        prev=prev_text,
+        notes_block=notes_block,
+        new_lines=new_lines_text,
+    )
+    t0 = time.time()
+    raw = _chat_retry(prompt, cfg, json_mode=True)
+    parsed = _parse_summary_json(raw)
+    if parsed:
+        _log("info", f"实时纪要增量更新完成（新增 {len(lines)} 句，耗时 {time.time() - t0:.1f}s）")
+    return parsed
 
 
 def summarize(processed_md: str, cfg: LLMConfig, on_log=None, meeting_context: str = "", template_hint: str = "") -> dict | str:
@@ -446,12 +545,25 @@ def summarize(processed_md: str, cfg: LLMConfig, on_log=None, meeting_context: s
         return _parse_summary_json(raw) or raw
     chunks = _split_text(processed_md, 6000)
     _log("info", f"总结: 长文 map-reduce, 切 {len(chunks)} 块")
-    partials = []
-    for i, c in enumerate(chunks):
+    partials = [None] * len(chunks)
+
+    def _sum_one(i: int, c: str):
         t0 = time.time()
         _log("info", f"总结第 {i+1}/{len(chunks)} 块 ...")
-        partials.append(_chat_retry(ctx + SUMMARIZE_PROMPT.format(input=c), cfg, json_mode=True))
+        res = _chat_retry(ctx + SUMMARIZE_PROMPT.format(input=c), cfg, json_mode=True)
         _log("info", f"总结第 {i+1}/{len(chunks)} 块完成 ({time.time()-t0:.1f}s)")
+        return i, res
+
+    if cfg.mode == "api" and len(chunks) > 1:
+        with ThreadPoolExecutor(max_workers=min(3, len(chunks))) as pool:
+            futs = [pool.submit(_sum_one, i, c) for i, c in enumerate(chunks)]
+            for fut in as_completed(futs):
+                idx, res = fut.result()
+                partials[idx] = res
+    else:
+        for i, c in enumerate(chunks):
+            idx, res = _sum_one(i, c)
+            partials[idx] = res
     _log("info", "合并总结 ...")
     raw = _chat_retry(ctx + REDUCE_PROMPT.format(input="\n\n".join(partials)), cfg, json_mode=True)
     _log("info", "总结完成")

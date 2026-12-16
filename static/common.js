@@ -174,3 +174,80 @@ function promptDialog(message, defaultValue, opts) {
     });
   });
 }
+
+// === macOS 原生无壳融合顶栏桥接（全页面共用） ===
+(function initTingjiNativeChrome() {
+  const isNative = !!(window.__tingjiFrameless && window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.tingjiWindow);
+  if (isNative && document.body) {
+    document.body.classList.add('tingji-native');
+  }
+
+  function postWin(action) {
+    if (!isNative) return;
+    try { window.webkit.messageHandlers.tingjiWindow.postMessage({ action }); } catch (e) {}
+  }
+
+  function applyWindowState(st) {
+    if (!st) return;
+    const modeBtn = document.querySelector('[data-win-action="toggleMode"]');
+    if (modeBtn) {
+      const isComp = st.mode === 'companion';
+      modeBtn.title = isComp ? '展开宽屏复盘' : '收窄为右侧伴生栏';
+      modeBtn.classList.toggle('active', !isComp);
+    }
+    const pinBtn = document.querySelector('[data-win-action="togglePin"]');
+    if (pinBtn) {
+      pinBtn.title = st.pinned ? '已置顶（点击取消）' : '窗口置顶';
+      pinBtn.classList.toggle('active', !!st.pinned);
+    }
+  }
+
+  window.__onTingjiWindowState = applyWindowState;
+
+  document.addEventListener('DOMContentLoaded', () => {
+    if (isNative) {
+      document.body.classList.add('tingji-native');
+      if (window.__tingjiWindowState) applyWindowState(window.__tingjiWindowState);
+      postWin('syncState');
+    }
+
+    // 顶栏空白区域拖拽移动原生窗口 + 双击缩放
+    document.querySelectorAll('.top-chrome').forEach(bar => {
+      bar.addEventListener('mousedown', (e) => {
+        if (!isNative || e.button !== 0) return;
+        if (e.target.closest('button, a, input, select, .chrome-menu, .chrome-popover')) return;
+        postWin('startDrag');
+      });
+      bar.addEventListener('dblclick', (e) => {
+        if (!isNative) return;
+        if (e.target.closest('button, a, input, select, .chrome-menu, .chrome-popover')) return;
+        postWin('doubleClickTitlebar');
+      });
+    });
+
+    // 原生窗口按钮（宽屏切换 / 置顶）
+    document.querySelectorAll('[data-win-action]').forEach(btn => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        postWin(btn.dataset.winAction);
+      });
+    });
+
+    // 通用 ··· 下拉菜单切换与点击外部关闭
+    document.querySelectorAll('[data-menu-toggle]').forEach(btn => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const menu = document.getElementById(btn.dataset.menuToggle);
+        if (!menu) return;
+        const willOpen = menu.classList.contains('hidden');
+        document.querySelectorAll('.chrome-popover').forEach(m => m.classList.add('hidden'));
+        if (willOpen) menu.classList.remove('hidden');
+      });
+    });
+    document.addEventListener('click', (e) => {
+      if (!e.target.closest('.chrome-popover') && !e.target.closest('[data-menu-toggle]')) {
+        document.querySelectorAll('.chrome-popover').forEach(m => m.classList.add('hidden'));
+      }
+    });
+  });
+})();

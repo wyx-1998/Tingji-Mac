@@ -264,6 +264,7 @@ async def _run_asr(task_id, meeting_id, cfg) -> None:
 
 
 async def _run_polish(task_id, meeting_id, cfg) -> None:
+    storage.update_meta(meeting_id, status="llm_polishing")
     update(task_id, status="llm_polishing", step="LLM 整理", progress=POLISH_START)
     data = storage.get_meeting(meeting_id)
     if not data["raw"]:
@@ -294,6 +295,7 @@ async def _run_polish(task_id, meeting_id, cfg) -> None:
 
 
 async def _run_summarize(task_id, meeting_id, cfg) -> None:
+    storage.update_meta(meeting_id, status="llm_summarizing")
     update(task_id, status="llm_summarizing", step="LLM 总结", progress=POLISH_END)
     data = storage.get_meeting(meeting_id)
     processed = data["processed"] or ""
@@ -327,8 +329,11 @@ async def _run_topics(task_id, meeting_id, cfg, force: bool = False) -> None:
     if existing and existing.get("manual") and not force:
         append_log(meeting_id, "info", "议题时间轴已有手动修改，跳过自动生成（如需覆盖请在详情页点「重新生成」）")
         return
-    storage.update_meta(meeting_id, status="llm_topics")
-    update(task_id, status="llm_topics", step="生成议题时间轴", progress=SUMMARY_END)
+    cur_status = (data.get("meta") or {}).get("status")
+    in_parallel = cur_status in ("llm_polishing", "llm_summarizing")
+    if not in_parallel:
+        storage.update_meta(meeting_id, status="llm_topics")
+        update(task_id, status="llm_topics", step="生成议题时间轴", progress=SUMMARY_END)
     loop = asyncio.get_running_loop()
     t0 = time.time()
     segs = await loop.run_in_executor(None, llm.segment_topics, sentences, cfg.llm, _log_cb(meeting_id))
@@ -339,26 +344,33 @@ async def _run_topics(task_id, meeting_id, cfg, force: bool = False) -> None:
             "generated_at": datetime.now().isoformat(timespec="seconds"),
         })
         append_log(meeting_id, "info", f"议题时间轴生成完成：共 {len(segs)} 段议题")
-        update(task_id, progress=TOPICS_END)
+        if not in_parallel:
+            update(task_id, progress=TOPICS_END)
     else:
         append_log(meeting_id, "warn", "议题时间轴生成失败（模型未返回有效分段），可在详情页重试或手动编辑")
-        update(task_id, progress=TOPICS_END)
+        if not in_parallel:
+            update(task_id, progress=TOPICS_END)
 
 
 async def retry_llm(meeting_id: str, cfg, task_id: Optional[str] = None) -> str:
     if task_id is None:
         task_id = register_task(meeting_id)["task_id"]
     # P1: polish+summarize 走外部 LLM（无模型单例互斥），不需要 _asr_lock；多会议可并发整理。
+    # 提速：topics 仅依赖 raw.json，与 polish→summarize 并行执行，隐藏议题分段耗时。
     try:
-        await _run_polish(task_id, meeting_id, cfg)
-        await _run_summarize(task_id, meeting_id, cfg)
-        try:
-            await _run_topics(task_id, meeting_id, cfg)
-        except Exception as e:
-            # 议题分段是渐进增强：失败不拖垮整理结果
-            append_log(meeting_id, "warn", f"议题时间轴生成出错（不影响纪要）：{e}")
-            update(task_id, progress=TOPICS_END)
-        storage.update_meta(meeting_id, status="done", error=None)
+        async def _polish_then_summarize():
+            await _run_polish(task_id, meeting_id, cfg)
+            await _run_summarize(task_id, meeting_id, cfg)
+
+        async def _safe_topics():
+            try:
+                await _run_topics(task_id, meeting_id, cfg)
+            except Exception as e:
+                # 议题分段是渐进增强：失败不拖垮整理结果
+                append_log(meeting_id, "warn", f"议题时间轴生成出错（不影响纪要）：{e}")
+
+        await asyncio.gather(_polish_then_summarize(), _safe_topics())
+        storage.update_meta(meeting_id, status="done", error=None, live_minutes_draft=False)
         update(task_id, status="done", progress=100, step="完成")
         _log_stage_summary(meeting_id, "整理完成",
                            ("convert", "转换"), ("asr", "识别"), ("polish", "整理"), ("summarize", "总结"))
@@ -485,7 +497,12 @@ async def _refine_live(meeting_id: str, fname: str, duration_ms: int, cfg,
     append_log(meeting_id, "info",
                f"二次识别完成：{len(raw.get('sentences', []))} 句，{raw.get('spk_count', 0)} 位说话人"
                f"（耗时 {time.time() - t0:.0f}s）")
-    update(task_id, status="asr_done", progress=ASR_REAL_END, step="识别完成，待整理")
+    # 会后无缝衔接：有有效发言且配置了 LLM 时，自动衔接生成终版纪要与议题时间轴
+    if getattr(cfg, "llm", None) is not None and raw.get("sentences"):
+        append_log(meeting_id, "info", "自动衔接生成终版会议纪要与议题时间轴…")
+        await retry_llm(meeting_id, cfg, task_id=task_id)
+    else:
+        update(task_id, status="asr_done", progress=ASR_REAL_END, step="识别完成，待整理")
 
 
 async def recover_live(meeting_id: str, cfg, task_id: Optional[str] = None) -> str:

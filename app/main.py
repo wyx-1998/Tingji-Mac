@@ -1509,6 +1509,7 @@ async def _live_grace_finalize(meeting_id: str) -> None:
     sess = _live_sessions.pop(meeting_id, None)
     if sess is None:
         return
+    sess["closed"] = True
     engine = sess["engine"]
     tid = sess["task_id"]
     tasks.append_log(meeting_id, "warn", "重连超时，已保存已录制内容；断线期间的内容未录制")
@@ -1569,8 +1570,15 @@ async def realtime_ws(ws: WebSocket, meeting_id: str):
         if gap_s > 3:
             engine.pad_silence(int(min(gap_s, _LIVE_PAD_CAP_S) * stream.SAMPLE_RATE))
         snap = engine.snapshot()
-        await _send({"type": "resumed", "sentences": snap.sentences,
-                     "duration_ms": snap.duration_ms})
+        sess["send"] = _send
+        await _send({
+            "type": "resumed",
+            "sentences": snap.sentences,
+            "duration_ms": snap.duration_ms,
+            "live_minutes": sess.get("live_minutes"),
+            "minutes_version": sess.get("minutes_version", 0),
+            "minutes_updated_at": sess.get("minutes_updated_at", ""),
+        })
         tasks.append_log(meeting_id, "info", f"实时连接已恢复，继续记录（中断约 {gap_s:.0f}s）")
     elif sess is not None:
         # 已有活跃连接在录这场会（多半是两个实时页都开着），拒绝第二个。
@@ -1594,12 +1602,124 @@ async def realtime_ws(ws: WebSocket, meeting_id: str):
         # so the hourly cron won't mistake a healthy recording for a stale one.
         live_task_id = tasks.register_task(meeting_id)["task_id"]
         tasks.update(live_task_id, status="live_recording", step="实时记录中")
-        sess = {"engine": engine, "task_id": live_task_id, "seen": 0,
-                "last_feed_at": time.time(), "grace_task": None}
+        now_ts = time.time()
+        sess = {
+            "engine": engine,
+            "task_id": live_task_id,
+            "seen": 0,
+            "started_at": now_ts,
+            "last_feed_at": now_ts,
+            "grace_task": None,
+            "send": _send,
+            "closed": False,
+            "live_minutes": None,
+            "minutes_idx": 0,
+            "minutes_last_at": 0.0,
+            "minutes_in_flight": False,
+            "minutes_version": 0,
+            "minutes_updated_at": "",
+        }
         _live_sessions[meeting_id] = sess
         await _send({"type": "status", "message": "正在预热本地实时语音引擎（约 2 秒）…"})
         await engine.start(stream.load_hotwords(), config.asr.stream_language or None)
         await _send({"type": "ready"})
+
+    async def _send_sess(obj: dict):
+        fn = sess.get("send")
+        if fn is not None:
+            await fn(obj)
+
+    def _schedule_live_minutes(all_sentences: list[dict], force: bool = False) -> None:
+        if config is None or sess.get("closed") or sess.get("minutes_in_flight"):
+            return
+        total = len(all_sentences)
+        if total == 0:
+            if force:
+                asyncio.create_task(_send_sess({
+                    "type": "live_minutes_status",
+                    "status": "idle",
+                    "message": "暂无语音内容，请先说话",
+                }))
+            return
+        idx = sess.get("minutes_idx", 0)
+        new_sents = all_sentences[idx:]
+        if not force:
+            if not new_sents:
+                return
+            new_chars = sum(len(str(s.get("text") or "").strip()) for s in new_sents)
+            now_t = time.time()
+            has_prev = sess.get("live_minutes") is not None
+            if not has_prev:
+                # 首次出稿：满 20s 且累计 ≥80 字，或累计 ≥160 字即快速生成第一版
+                ready = (new_chars >= 80 and (now_t - sess.get("started_at", now_t)) >= 20) or new_chars >= 160
+            else:
+                # 滚动更新：距上次 ≥35s 且新增 ≥100 字，或新增 ≥260 字
+                ready = (new_chars >= 100 and (now_t - sess.get("minutes_last_at", 0.0)) >= 35) or new_chars >= 260
+            if not ready:
+                return
+        elif not new_sents and sess.get("live_minutes") is not None:
+            asyncio.create_task(_send_sess({
+                "type": "live_minutes_status",
+                "status": "ready",
+                "message": "已是最新纪要",
+            }))
+            return
+
+        sess["minutes_in_flight"] = True
+        prev_snap = sess.get("live_minutes")
+        sents_copy = [dict(s) for s in new_sents]
+        end_idx = total
+
+        async def _worker():
+            try:
+                await _send_sess({"type": "live_minutes_status", "status": "updating", "message": "正在提炼实时纪要…"})
+                loop = asyncio.get_running_loop()
+                notes = storage.load_notes(meeting_id)
+                cur_meta = (storage.get_meeting(meeting_id) or {}).get("meta") or {}
+                title = cur_meta.get("title") or "实时会议"
+                updated = await loop.run_in_executor(
+                    None,
+                    llm.update_live_minutes,
+                    prev_snap,
+                    sents_copy,
+                    notes,
+                    config.llm,
+                    title,
+                    lambda lvl, msg: tasks.append_log(meeting_id, lvl, msg),
+                )
+                if sess.get("closed"):
+                    return
+                if updated:
+                    sess["live_minutes"] = updated
+                    sess["minutes_idx"] = end_idx
+                    sess["minutes_last_at"] = time.time()
+                    sess["minutes_version"] = sess.get("minutes_version", 0) + 1
+                    sess["minutes_updated_at"] = datetime.now().strftime("%H:%M:%S")
+                    # 实时落盘初版纪要：停录跳详情页瞬间可见，异常中断也不丢
+                    storage.save_summary_json(meeting_id, updated)
+                    storage.save_summary(meeting_id, llm.summary_to_md(updated))
+                    storage.update_meta(meeting_id, live_minutes_draft=True)
+                    await _send_sess({
+                        "type": "live_minutes",
+                        "data": updated,
+                        "version": sess["minutes_version"],
+                        "updated_at": sess["minutes_updated_at"],
+                        "sentence_count": end_idx,
+                    })
+                else:
+                    await _send_sess({"type": "live_minutes_status", "status": "idle", "message": "本轮无可提炼要点"})
+            except Exception as e:
+                log.warning("live minutes update failed: %s", e)
+                if not sess.get("closed"):
+                    await _send_sess({
+                        "type": "live_minutes_status",
+                        "status": "error",
+                        "message": f"实时纪要暂未更新（{str(e)[:40]}）",
+                    })
+            finally:
+                sess["minutes_in_flight"] = False
+
+        asyncio.create_task(_worker())
 
     parked = False
     try:
@@ -1617,6 +1737,9 @@ async def realtime_ws(ws: WebSocket, meeting_id: str):
                     continue
                 if cmd.get("action") == "stop":
                     break
+                if cmd.get("action") == "refresh_minutes":
+                    snap_now = engine.snapshot()
+                    _schedule_live_minutes(snap_now.sentences, force=True)
                 continue
             result = await engine.feed(chunk)
             sess["last_feed_at"] = time.time()
@@ -1628,7 +1751,9 @@ async def realtime_ws(ws: WebSocket, meeting_id: str):
                 await _send({"type": "sentence", **s})
             seen = len(result.sentences)
             sess["seen"] = seen
+            _schedule_live_minutes(result.sentences, force=False)
 
+        sess["closed"] = True
         final = await engine.finalize()
         await tasks.finalize_live(meeting_id, stream.result_to_dict(final),
                                   engine.pcm_bytes(), stream.SAMPLE_RATE, config,

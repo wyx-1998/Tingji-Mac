@@ -49,32 +49,56 @@ header { flex-shrink: 0; }
   min-width: 0;
 }
 
-/* 顶部快捷导出与复制 */
+/* 标题行 + 唯一主操作按钮 */
+.meeting-doc-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.meeting-doc-h1 {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  line-height: 1.3;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  flex: 1;
+}
+
 .copy-minutes-btn {
   background: var(--accent);
-  color: #fff;
-  border-color: transparent;
-  padding: 5px 11px;
-  font-size: 12.5px;
-  font-weight: 500;
+  color: var(--accent-fg);
+  border: 1px solid var(--accent);
+  padding: 4px 11px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex: none;
 }
-.copy-minutes-btn:hover:not(:disabled) { background: var(--accent-deep); }
+.copy-minutes-btn:hover:not(:disabled) { background: var(--accent-deep); border-color: var(--accent-deep); }
 .copy-minutes-btn.copied {
   background: var(--ok);
+  border-color: var(--ok);
   color: #fff;
 }
 
 .retry-btn {
-  background: var(--accent-soft);
-  color: var(--accent);
-  border: 1px solid rgba(37, 99, 235, 0.25);
+  background: var(--surface-2);
+  color: var(--ink);
+  border: 1px solid var(--border);
   padding: 5px 11px;
   font-size: 12.5px;
   white-space: nowrap;
 }
 .retry-btn:hover:not(:disabled) {
   background: var(--accent);
-  color: #fff;
+  color: var(--accent-fg);
 }
 
 .export-row {
@@ -93,7 +117,7 @@ header { flex-shrink: 0; }
 }
 .export-row button.mini { height: 28px; }
 
-/* === 主体外壳（铺满桌面，不再锁死 940px） === */
+/* === 主体外壳（无嵌套外框，通栏 1px 建筑发丝线分隔） === */
 .meeting-main {
   flex: 1;
   display: flex;
@@ -103,17 +127,17 @@ header { flex-shrink: 0; }
   width: 100%;
   max-width: 1480px;
   margin: 0 auto;
-  padding: 10px 16px 0;
-  gap: 8px;
+  padding: 0;
+  gap: 0;
+  background: var(--surface);
 }
 
-/* === 紧凑元信息与可折叠时间轴条 === */
+/* === 标题元信息区（底部通栏 1px 建筑发丝线） === */
 .meeting-meta {
   flex-shrink: 0;
   background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--r-md);
-  padding: 9px 12px;
+  border-bottom: 1px solid var(--border);
+  padding: 13px 18px 11px;
   display: flex;
   flex-direction: column;
   gap: 7px;
@@ -383,14 +407,20 @@ header { flex-shrink: 0; }
 }
 .search-bar button.mini:hover { background: var(--surface-2); }
 
-/* === 主工作区：宽屏默认左右双栏（左结论 + 右逐字稿），窄屏单栏 Tab === */
+/* === 主工作区：建筑发丝线通栏单平面（宽屏左右 1px 竖线双栏，窄栏单栏） === */
+.meeting-sticky {
+  padding: 8px 18px;
+  border-bottom: 1px solid var(--border);
+  background: var(--chrome);
+  flex-shrink: 0;
+}
 .meeting-body {
   flex: 1;
   min-height: 0;
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  padding-bottom: 10px;
+  padding-bottom: 0;
 }
 
 .panel {
@@ -399,8 +429,8 @@ header { flex-shrink: 0; }
   min-height: 0;
   overflow-y: auto;
   background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--r-md);
+  border: none;
+  border-radius: 0;
   padding: 16px 18px;
 }
 .panel.active { display: block; }
@@ -435,7 +465,7 @@ header { flex-shrink: 0; }
   .meeting-body.dual-pane {
     display: grid;
     grid-template-columns: minmax(0, 1.25fr) minmax(320px, 0.95fr);
-    gap: 12px;
+    gap: 0;
     align-items: stretch;
   }
   .meeting-body.dual-pane #tab-summary.active,
@@ -443,6 +473,7 @@ header { flex-shrink: 0; }
     grid-column: 1;
     grid-row: 1;
     display: block;
+    border-right: 1px solid var(--border);
   }
   .meeting-body.dual-pane #tab-raw {
     grid-column: 2;
@@ -465,61 +496,64 @@ header { flex-shrink: 0; }
   }
 }
 
-/* === AI 纪要卡片化结构（概述 / 决议 / 待办 / 待讨论） === */
+/* === AI 纪要建筑发丝线结构（核心概览细框 + 章节 1px 分隔线） === */
 .sum-cards {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 0;
 }
 .sum-overview-card {
   background: var(--surface-2);
+  border: 1px solid var(--border);
   border-radius: var(--r-md);
-  padding: 13px 15px;
-  border-left: 3px solid var(--accent);
+  padding: 12px 14px;
+  margin-bottom: 4px;
 }
 .sum-overview-label {
-  font-size: 11.5px;
-  font-weight: 700;
-  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-faint);
   margin-bottom: 5px;
   letter-spacing: 0.03em;
 }
 .sum-overview {
-  font-size: 14px;
-  line-height: 1.7;
+  font-size: 13.5px;
+  line-height: 1.65;
   color: var(--ink);
   margin: 0;
 }
 
 .sum-section {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--r-md);
-  padding: 12px 14px;
+  background: transparent;
+  border: none;
+  border-bottom: 1px solid var(--border-soft);
+  border-radius: 0;
+  padding: 14px 0;
+}
+.sum-section:last-child {
+  border-bottom: none;
 }
 .sum-section h4 {
   display: flex;
   align-items: center;
   gap: 6px;
-  font-size: 12.5px;
-  font-weight: 700;
-  margin: 0 0 8px;
-  color: var(--ink);
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  margin: 0 0 9px;
+  color: var(--ink-faint);
 }
-.sum-section.sec-decisions h4 { color: var(--accent); }
-.sum-section.sec-actions h4 { color: var(--ok); }
-.sum-section.sec-questions h4 { color: var(--warn); }
 
 .sum-section ul {
   margin: 0;
-  padding-left: 18px;
+  padding-left: 16px;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
 }
 .sum-section li {
-  font-size: 14px;
-  line-height: 1.65;
+  font-size: 13.5px;
+  line-height: 1.6;
   color: var(--ink);
 }
 .sum-section.sec-actions ul {
@@ -533,26 +567,27 @@ header { flex-shrink: 0; }
 .sum-section.sec-actions li::before {
   content: "";
   position: absolute;
-  left: 2px;
-  top: 6px;
-  width: 12px;
-  height: 12px;
-  border-radius: 3px;
-  border: 1.5px solid var(--ok);
+  left: 1px;
+  top: 5px;
+  width: 13px;
+  height: 13px;
+  border-radius: 3.5px;
+  border: 1.3px solid var(--border-strong);
+  background: var(--surface);
 }
 
-/* 纪要时间戳回跳 chip */
+/* 纪要时间戳回跳 chip（克制 1px 细框） */
 .ts-chip {
   display: inline-flex;
   align-items: center;
   margin-left: 6px;
-  padding: 0 6px;
-  border: 1px solid rgba(37, 99, 235, 0.25);
-  border-radius: 999px;
-  background: var(--accent-soft);
-  color: var(--accent);
+  padding: 0 5px;
+  border: 1px solid var(--border-soft);
+  border-radius: 4px;
+  background: var(--surface-2);
+  color: var(--ink-faint);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 10.5px;
   line-height: 18px;
   cursor: pointer;
   vertical-align: 1px;
@@ -561,7 +596,7 @@ header { flex-shrink: 0; }
 }
 .ts-chip:hover {
   background: var(--accent);
-  color: #fff;
+  color: var(--accent-fg);
   border-color: var(--accent);
 }
 
@@ -761,10 +796,10 @@ header { flex-shrink: 0; }
 }
 .compare-raw-line.compare-play-active {
   background: var(--accent);
-  color: #fff;
+  color: var(--accent-fg);
 }
 .compare-raw-line.compare-play-active .ts,
-.compare-raw-line.compare-play-active .spk { color: rgba(255, 255, 255, 0.85); }
+.compare-raw-line.compare-play-active .spk { color: var(--accent-fg); opacity: 0.8; }
 .compare-proc-block.compare-play-active {
   background: var(--accent-soft);
   border-color: var(--accent);
@@ -780,7 +815,7 @@ mark.search-hit {
 }
 mark.search-hit.current {
   background: var(--accent);
-  color: #fff;
+  color: var(--accent-fg);
 }
 
 /* 日志弹层 */
@@ -876,13 +911,34 @@ mark.search-hit.current {
 .sum-edit-field { display: block; font-size: 12px; color: var(--ink-faint); margin-bottom: 10px; }
 .sum-edit-field .md-editor { margin-top: 4px; }
 
-/* 窄边栏伴生适配（≤ 680px，380px 侧边栏也能顺畅查历史纪要） */
-@media (max-width: 680px) {
-  .meeting-main { padding: 8px 10px 0; }
-  .export-row select { display: none; }
-  .header-right #log-btn, .header-right #settings-btn { padding: 5px 8px; font-size: 12px; }
+.live-draft-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  margin-bottom: 12px;
+  border-radius: var(--r-sm);
+  background: var(--ok-soft);
+  border: 1px solid rgba(22, 163, 74, 0.22);
+  color: var(--ok);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.live-draft-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--ok);
+  flex: none;
+}
+
+/* 窄边栏伴生适配（≤ 760px） */
+@media (max-width: 760px) {
+  .meeting-meta { padding: 12px 14px 10px; }
+  .meeting-sticky { padding: 8px 14px; }
+  .panel { padding: 14px; }
   .compare-grid { grid-template-columns: 1fr; }
-  .audio-bar { padding: 6px 10px; gap: 8px; flex-wrap: wrap; }
+  .audio-bar { padding: 7px 12px; gap: 8px; flex-wrap: wrap; }
   .play-opts { width: 100%; justify-content: flex-end; }
   .search-bar { max-width: none; width: 100%; }
 }

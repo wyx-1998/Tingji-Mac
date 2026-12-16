@@ -21,11 +21,17 @@ const liveNotesQueue = []; // { ts, text, synced }
 const hasNativeAudio = !!(window.__tingjiNativeAudio && window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.tingjiAudio);
 let captureMode = hasNativeAudio ? "both" : "mic";
 let usingNativeCapture = false;
+let latestLiveMinutes = null;
+let liveMinutesVersion = 0;
+let liveSentenceCount = 0;
+let activeLivePane = "lines"; // 窄栏默认先看实时字幕，随时可切实时纪要
 
 const $ = (id) => document.getElementById(id);
 
 function setModeButtonsDisabled(disabled) {
   document.querySelectorAll(".live-mode-btn").forEach(b => { b.disabled = disabled; });
+  const trig = $("live-mode-trigger");
+  if (trig) trig.disabled = disabled;
 }
 
 if (hasNativeAudio && $("live-mode-bar")) {
@@ -35,6 +41,10 @@ if (hasNativeAudio && $("live-mode-bar")) {
       if (btn.disabled) return;
       captureMode = btn.dataset.mode || "both";
       document.querySelectorAll(".live-mode-btn").forEach(b => b.classList.toggle("active", b === btn));
+      const trig = $("live-mode-trigger");
+      if (trig) trig.textContent = (btn.dataset.label || btn.textContent.trim()) + " ▾";
+      const menu = $("live-mode-menu");
+      if (menu) menu.classList.add("hidden");
     });
   });
 }
@@ -57,35 +67,31 @@ function showPermBanner(msg, showBtn) {
 }
 
 function updateMeters(sysPeak, micPeak) {
-  const sysFill = $("meter-sys-fill");
-  const micFill = $("meter-mic-fill");
-  if (sysFill) sysFill.style.width = `${Math.min(100, Math.round(sysPeak * 260))}%`;
-  if (micFill) micFill.style.width = `${Math.min(100, Math.round(micPeak * 260))}%`;
-  const dot = $("live-rec-dot");
-  if (dot) {
-    const peak = Math.max(sysPeak, micPeak);
-    dot.style.transform = `scale(${(1 + Math.min(0.65, peak * 3.5)).toFixed(2)})`;
+  const eq = $("live-eq");
+  if (eq) {
+    const bars = eq.querySelectorAll("span");
+    const p1 = Math.max(4, Math.min(14, Math.round(4 + (sysPeak || 0) * 32)));
+    const p2 = Math.max(5, Math.min(14, Math.round(5 + Math.max(sysPeak || 0, micPeak || 0) * 36)));
+    const p3 = Math.max(4, Math.min(14, Math.round(4 + (micPeak || 0) * 32)));
+    if (bars[0]) bars[0].style.height = `${p1}px`;
+    if (bars[1]) bars[1].style.height = `${p2}px`;
+    if (bars[2]) bars[2].style.height = `${p3}px`;
   }
 }
 
 // 原生 macOS 采集器回调（100ms 一次 16kHz Int16 PCM Base64 + 双路电平）
 window.__onNativeAudioStarted = (mode) => {
   showPermBanner("", false);
-  const meters = $("live-meters");
-  if (meters) {
-    meters.classList.remove("hidden");
-    $("meter-sys-wrap").classList.toggle("hidden", mode === "mic");
-    $("meter-mic-wrap").classList.toggle("hidden", mode === "system");
-  }
   $("live-start").classList.add("hidden");
   $("live-stop").classList.remove("hidden");
   $("live-stop").disabled = false;
-  $("live-timer").classList.remove("hidden");
+  const recAct = $("live-rec-active");
+  if (recAct) recAct.classList.remove("hidden");
   setModeButtonsDisabled(true);
   startTime = Date.now();
   timerInterval = setInterval(updateTimer, 1000);
   setRecordingIndicator(true);
-  const label = mode === "both" ? "双路内录中（腾讯会议+麦克风）" : (mode === "system" ? "系统声音内录中" : "麦克风录音中");
+  const label = mode === "both" ? "双路内录中（会议+麦）" : (mode === "system" ? "系统声音内录中" : "麦克风录音中");
   setStatus(label);
 };
 
@@ -197,6 +203,132 @@ if ($("live-copy-btn")) {
   });
 }
 
+// === 实时纪要视图与 Tab 切换 ===
+
+function switchLivePane(pane) {
+  activeLivePane = pane === "minutes" ? "minutes" : "lines";
+  document.querySelectorAll(".live-pane-tab").forEach(btn => {
+    btn.classList.toggle("active", btn.dataset.pane === activeLivePane);
+  });
+  const mPane = $("live-pane-minutes");
+  const lPane = $("live-pane-lines");
+  if (mPane) mPane.classList.toggle("active", activeLivePane === "minutes");
+  if (lPane) lPane.classList.toggle("active", activeLivePane === "lines");
+  if (activeLivePane === "minutes" && $("live-minutes-dot")) {
+    $("live-minutes-dot").classList.add("hidden");
+  }
+}
+
+document.querySelectorAll(".live-pane-tab").forEach(btn => {
+  btn.addEventListener("click", () => switchLivePane(btn.dataset.pane));
+});
+
+function formatLiveClock(sec) {
+  const s = Math.max(0, Math.floor(Number(sec) || 0));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  const pad = (n) => String(n).padStart(2, "0");
+  return h > 0 ? `${h}:${pad(m)}:${pad(r)}` : `${m}:${pad(r)}`;
+}
+
+function setLiveMinutesMeta(text, isUpdating = false) {
+  const el = $("live-minutes-meta");
+  if (!el) return;
+  el.textContent = text;
+  el.classList.toggle("updating", !!isUpdating);
+}
+
+function renderLiveMinutes(data, version, updatedAt) {
+  latestLiveMinutes = data;
+  if (version) liveMinutesVersion = version;
+  const body = $("live-minutes-body");
+  if (!body) return;
+  if (!data) return;
+
+  const renderList = (title, items, isAction = false) => {
+    if (!items || !items.length) return "";
+    const lis = items.map(item => {
+      const text = typeof item === "string" ? item : (item.text || "");
+      const tsArr = (typeof item === "object" && Array.isArray(item.ts)) ? item.ts.slice(0, 2) : [];
+      const tsHtml = tsArr.map(t => `<span class="lm-ts">${formatLiveClock(t)}</span>`).join("");
+      const marker = isAction ? `<span class="lm-chk" aria-hidden="true"></span>` : `<span class="lm-dash" aria-hidden="true"></span>`;
+      return `<li>${marker}<span>${escapeHtml(text)}${tsHtml}</span></li>`;
+    }).join("");
+    return `<div class="lm-sec-row"><span class="lm-eyebrow">${title}</span><ul class="lm-items">${lis}</ul></div>`;
+  };
+
+  let html = "";
+  if (data.summary) {
+    const verLabel = liveMinutesVersion ? `第 ${liveMinutesVersion} 版` : "自动提炼";
+    html += `<div class="lm-summary-box"><div class="lm-box-head"><span class="lm-eyebrow">核心进展</span><span class="lm-eyebrow-meta">${verLabel}${updatedAt ? ` · ${updatedAt}` : ""}</span></div><p class="lm-summary-p">${escapeHtml(data.summary)}</p></div>`;
+  }
+  html += renderList("核心要点", data.key_points, false);
+  html += renderList("已定结论", data.decisions, false);
+  html += renderList("待办事项", data.action_items, true);
+  html += renderList("待确认问题", data.open_questions, false);
+
+  if (!html) {
+    html = `<div class="live-placeholder">暂未提炼出结构化要点，继续发言将自动更新…</div>`;
+  }
+  body.innerHTML = html;
+
+  const verText = liveMinutesVersion ? `第 ${liveMinutesVersion} 版` : "已更新";
+  const timeText = updatedAt ? ` · ${updatedAt}` : "";
+  setLiveMinutesMeta(`${verText}${timeText}`, false);
+
+  if (activeLivePane !== "minutes" && $("live-minutes-dot")) {
+    $("live-minutes-dot").classList.remove("hidden");
+  }
+}
+
+function buildLiveMinutesMarkdown() {
+  if (!latestLiveMinutes) return "";
+  const title = ($("live-title")?.value || "实时会议").trim();
+  const lines = [`# ${title}（实时纪要）`];
+  if (latestLiveMinutes.summary) {
+    lines.push("", "## 当前进展", latestLiveMinutes.summary);
+  }
+  const addSec = (h, arr, prefix) => {
+    if (!arr || !arr.length) return;
+    lines.push("", `## ${h}`);
+    for (const item of arr) {
+      const text = typeof item === "string" ? item : (item.text || "");
+      if (text) lines.push(`${prefix}${text}`);
+    }
+  };
+  addSec("核心要点", latestLiveMinutes.key_points, "- ");
+  addSec("已定结论", latestLiveMinutes.decisions, "- ");
+  addSec("待办事项", latestLiveMinutes.action_items, "- [ ] ");
+  addSec("待确认问题", latestLiveMinutes.open_questions, "- ");
+  if (liveNotesQueue.length) {
+    lines.push("", "## 会中速记");
+    for (const n of liveNotesQueue) lines.push(`- ${n.ts ? `[${n.ts}] ` : ""}${n.text}`);
+  }
+  return lines.join("\n").trim();
+}
+
+if ($("live-refresh-minutes-btn")) {
+  $("live-refresh-minutes-btn").addEventListener("click", () => {
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      setLiveMinutesMeta("请先开始记录", false);
+      return;
+    }
+    ws.send(JSON.stringify({ action: "refresh_minutes" }));
+  });
+}
+
+if ($("live-copy-minutes-btn")) {
+  $("live-copy-minutes-btn").addEventListener("click", async () => {
+    const md = buildLiveMinutesMarkdown();
+    if (!md) return;
+    try { await navigator.clipboard.writeText(md); } catch {}
+    const btn = $("live-copy-minutes-btn");
+    btn.textContent = "✓ 已复制";
+    setTimeout(() => { btn.textContent = "复制纪要"; }, 1600);
+  });
+}
+
 // escapeHtml 见 static/common.js
 // v0.7：增强模式（GPU sidecar）暂不提供，实时页只保留标准模式，引擎选择器已移除。
 
@@ -227,6 +359,12 @@ function appendSentence(s) {
   li.innerHTML = `${tsStr ? `<span class="live-ts">${tsStr}</span>` : ""}<span class="live-text">${escapeHtml(s.text)}</span>`;
   ul.appendChild(li);
   ul.scrollTop = ul.scrollHeight;
+  liveSentenceCount += 1;
+  const cnt = $("live-lines-count");
+  if (cnt) {
+    cnt.textContent = String(liveSentenceCount);
+    cnt.classList.remove("hidden");
+  }
 }
 
 function updatePartial(text) {
@@ -268,6 +406,10 @@ function attachWsHandlers(sock) {
       appendSentence(d);
     } else if (d.type === "partial") {
       updatePartial(d.text);
+    } else if (d.type === "live_minutes") {
+      renderLiveMinutes(d.data, d.version, d.updated_at);
+    } else if (d.type === "live_minutes_status") {
+      setLiveMinutesMeta(d.message || "", d.status === "updating");
     } else if (d.type === "resumed") {
       // 宽限期内重连成功：用服务端快照重建列表（页面挂起/重载后 DOM 可能不完整）
       disconnected = false;
@@ -276,7 +418,11 @@ function attachWsHandlers(sock) {
       setStatus("已重连，继续实时记录…");
       const ul = $("live-lines");
       ul.innerHTML = "";
+      liveSentenceCount = 0;
       (d.sentences || []).forEach(appendSentence);
+      if (d.live_minutes) {
+        renderLiveMinutes(d.live_minutes, d.minutes_version, d.minutes_updated_at);
+      }
       if (pendingStop) {
         pendingStop = false;
         stop();
@@ -426,11 +572,7 @@ async function start() {
           const v = Math.abs(floats[i]);
           if (v > peak) peak = v;
         }
-        const dot = $("live-rec-dot");
-        if (dot) {
-          const scale = 1 + Math.min(0.65, peak * 3.5);
-          dot.style.transform = `scale(${scale.toFixed(2)})`;
-        }
+        updateMeters(peak, peak);
       }
 
       let pcmFloat = floats;
@@ -460,7 +602,8 @@ async function start() {
     $("live-start").classList.add("hidden");
     $("live-stop").classList.remove("hidden");
     $("live-stop").disabled = false;
-    $("live-timer").classList.remove("hidden");
+    const recAct = $("live-rec-active");
+    if (recAct) recAct.classList.remove("hidden");
     startTime = Date.now();
     timerInterval = setInterval(updateTimer, 1000);
     setRecordingIndicator(true);
@@ -477,7 +620,8 @@ function cleanupAudio() {
   if (audioCtx) { audioCtx.close(); audioCtx = null; }
   if (mediaStream) { mediaStream.getTracks().forEach(t => t.stop()); mediaStream = null; }
   if (timerInterval) { clearInterval(timerInterval); timerInterval = null; }
-  if ($("live-meters")) $("live-meters").classList.add("hidden");
+  const recAct = $("live-rec-active");
+  if (recAct) recAct.classList.add("hidden");
   updateMeters(0, 0);
   setModeButtonsDisabled(false);
   setRecordingIndicator(false);

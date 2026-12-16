@@ -539,7 +539,7 @@ final class TingjiMainWindowController: NSObject, NSWindowDelegate, WKNavigation
 
         win.level = isPinned ? .floating : .normal
         win.setFrame(targetFrame, display: true, animate: animated)
-        refreshToolbarButtons()
+        syncWindowStateToWeb()
     }
 
     func toggleLayoutMode() {
@@ -549,29 +549,16 @@ final class TingjiMainWindowController: NSObject, NSWindowDelegate, WKNavigation
     func togglePin() {
         isPinned.toggle()
         window?.level = isPinned ? .floating : .normal
-        refreshToolbarButtons()
+        syncWindowStateToWeb()
     }
 
-    private func refreshToolbarButtons() {
-        guard let items = window?.toolbar?.items else { return }
-        for item in items {
-            if item.itemIdentifier == Self.modeID {
-                let isComp = (layoutMode == .companion)
-                item.label = isComp ? "宽屏复盘" : "伴生窄栏"
-                item.toolTip = isComp ? "展开为宽屏双栏复盘模式" : "收窄贴到右侧，与腾讯会议并排同屏看"
-                item.image = NSImage(
-                    systemSymbolName: isComp ? "arrow.up.left.and.arrow.down.right" : "sidebar.right",
-                    accessibilityDescription: item.label
-                )
-            } else if item.itemIdentifier == Self.pinID {
-                item.label = isPinned ? "取消置顶" : "窗口置顶"
-                item.toolTip = isPinned ? "已置顶（不会被腾讯会议遮挡），点击取消" : "置顶窗口，方便与腾讯会议同屏查看"
-                item.image = NSImage(
-                    systemSymbolName: isPinned ? "pin.fill" : "pin",
-                    accessibilityDescription: item.label
-                )
-            }
-        }
+    private func syncWindowStateToWeb() {
+        let modeStr = (layoutMode == .companion) ? "companion" : "full"
+        let pinStr = isPinned ? "true" : "false"
+        webView?.evaluateJavaScript(
+            "window.__tingjiWindowState = { mode: '\(modeStr)', pinned: \(pinStr) }; window.__onTingjiWindowState && window.__onTingjiWindowState(window.__tingjiWindowState);",
+            completionHandler: nil
+        )
     }
 
     func reload() {
@@ -595,23 +582,19 @@ final class TingjiMainWindowController: NSObject, NSWindowDelegate, WKNavigation
         let rect = NSRect(x: 0, y: 0, width: 1200, height: 800)
         let win = NSWindow(
             contentRect: rect,
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
-        win.title = "听记 Tingji（本机离线）"
+        win.title = "听记 Tingji"
+        win.titleVisibility = .hidden
+        win.titlebarAppearsTransparent = true
+        win.isMovableByWindowBackground = false
         win.minSize = NSSize(width: 360, height: 520)
         win.isReleasedWhenClosed = false
         win.delegate = self
         win.collectionBehavior = [.fullScreenAuxiliary]
         win.center()
-
-        // 顶部原生轻量导航工具栏
-        let toolbar = NSToolbar(identifier: "TingjiMainToolbar")
-        toolbar.displayMode = .iconOnly
-        toolbar.delegate = self
-        win.toolbar = toolbar
-        win.toolbarStyle = .unified
 
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .default()
@@ -619,8 +602,9 @@ final class TingjiMainWindowController: NSObject, NSWindowDelegate, WKNavigation
         config.mediaTypesRequiringUserActionForPlayback = []
         let userContent = WKUserContentController()
         userContent.add(self, name: "tingjiAudio")
+        userContent.add(self, name: "tingjiWindow")
         let bridgeScript = WKUserScript(
-            source: "window.__tingjiNativeAudio = true;",
+            source: "window.__tingjiNativeAudio = true; window.__tingjiFrameless = true;",
             injectionTime: .atDocumentStart,
             forMainFrameOnly: true
         )
@@ -697,12 +681,33 @@ final class TingjiMainWindowController: NSObject, NSWindowDelegate, WKNavigation
         decisionHandler(.allow, preferences)
     }
 
-    // MARK: - WKScriptMessageHandler (原生双路系统内录桥接)
+    // MARK: - WKScriptMessageHandler (原生音频采集 + 无壳窗口桥接)
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard message.name == "tingjiAudio",
-              let body = message.body as? [String: Any],
+        guard let body = message.body as? [String: Any],
               let action = body["action"] as? String else { return }
+
+        if message.name == "tingjiWindow" {
+            switch action {
+            case "startDrag":
+                if let ev = NSApp.currentEvent {
+                    window?.performDrag(with: ev)
+                }
+            case "doubleClickTitlebar":
+                window?.performZoom(nil)
+            case "toggleMode":
+                toggleLayoutMode()
+            case "togglePin":
+                togglePin()
+            case "syncState":
+                syncWindowStateToWeb()
+            default:
+                break
+            }
+            return
+        }
+
+        guard message.name == "tingjiAudio" else { return }
 
         if action == "start" {
             let modeStr = (body["mode"] as? String) ?? "both"
@@ -777,6 +782,10 @@ final class TingjiMainWindowController: NSObject, NSWindowDelegate, WKNavigation
         if let path = webView.url?.path, !path.hasPrefix("/live") {
             audioCapturer.stop()
         }
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        syncWindowStateToWeb()
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
@@ -915,85 +924,72 @@ final class TingjiMainWindowController: NSObject, NSWindowDelegate, WKNavigation
             completionHandler(alert.runModal() == .alertFirstButtonReturn ? input.stringValue : nil)
         }
     }
-
-    // MARK: - Toolbar Actions
-
-    @objc private func toolbarBack() { webView?.goBack() }
-    @objc private func toolbarForward() { webView?.goForward() }
-    @objc private func toolbarReload() { webView?.reload() }
-    @objc private func toolbarHome() { open(url: manager.endpoint.baseURL) }
-    @objc private func toolbarLive() { open(url: manager.endpoint.liveURL, mode: .companion) }
-    @objc private func toolbarToggleMode() { toggleLayoutMode() }
-    @objc private func toolbarTogglePin() { togglePin() }
 }
 
-extension TingjiMainWindowController: NSToolbarDelegate {
-    private static let backID = NSToolbarItem.Identifier("back")
-    private static let forwardID = NSToolbarItem.Identifier("forward")
-    private static let reloadID = NSToolbarItem.Identifier("reload")
-    private static let homeID = NSToolbarItem.Identifier("home")
-    private static let liveID = NSToolbarItem.Identifier("live")
-    private static let modeID = NSToolbarItem.Identifier("mode")
-    private static let pinID = NSToolbarItem.Identifier("pin")
+// MARK: - Placement Mode & LaunchAgent Manager
 
-    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [Self.backID, Self.forwardID, Self.reloadID, .flexibleSpace, Self.homeID, Self.liveID, Self.modeID, Self.pinID]
-    }
+enum WidgetPlacementMode: String {
+    case desktop = "desktop"    // 贴在桌面壁纸层（类似 macOS 桌面小组件，不挡窗口）
+    case floating = "floating"  // 始终悬浮置顶
 
-    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        toolbarDefaultItemIdentifiers(toolbar)
-    }
-
-    func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier itemIdentifier: NSToolbarItem.Identifier, willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
-        let item = NSToolbarItem(itemIdentifier: itemIdentifier)
-        item.target = self
-        switch itemIdentifier {
-        case Self.backID:
-            item.label = "返回"
-            item.toolTip = "返回上一页"
-            item.image = NSImage(systemSymbolName: "chevron.left", accessibilityDescription: "返回")
-            item.action = #selector(toolbarBack)
-        case Self.forwardID:
-            item.label = "前进"
-            item.toolTip = "前进下一页"
-            item.image = NSImage(systemSymbolName: "chevron.right", accessibilityDescription: "前进")
-            item.action = #selector(toolbarForward)
-        case Self.reloadID:
-            item.label = "刷新"
-            item.toolTip = "刷新页面"
-            item.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: "刷新")
-            item.action = #selector(toolbarReload)
-        case Self.homeID:
-            item.label = "会议列表"
-            item.toolTip = "回到听记主页"
-            item.image = NSImage(systemSymbolName: "house", accessibilityDescription: "主页")
-            item.action = #selector(toolbarHome)
-        case Self.liveID:
-            item.label = "实时录音"
-            item.toolTip = "贴右伴生窄栏开始实时录音"
-            item.image = NSImage(systemSymbolName: "waveform", accessibilityDescription: "实时录音")
-            item.action = #selector(toolbarLive)
-        case Self.modeID:
-            let isComp = (layoutMode == .companion)
-            item.label = isComp ? "宽屏复盘" : "伴生窄栏"
-            item.toolTip = isComp ? "展开为宽屏双栏复盘模式" : "收窄贴到右侧，与腾讯会议并排同屏看"
-            item.image = NSImage(
-                systemSymbolName: isComp ? "arrow.up.left.and.arrow.down.right" : "sidebar.right",
-                accessibilityDescription: item.label
-            )
-            item.action = #selector(toolbarToggleMode)
-        case Self.pinID:
-            item.label = isPinned ? "取消置顶" : "窗口置顶"
-            item.toolTip = isPinned ? "已置顶，点击取消" : "置顶窗口，方便与腾讯会议同屏查看"
-            item.image = NSImage(
-                systemSymbolName: isPinned ? "pin.fill" : "pin",
-                accessibilityDescription: item.label
-            )
-            item.action = #selector(toolbarTogglePin)
-        default:
-            return nil
+    var displayName: String {
+        switch self {
+        case .desktop: return "贴在桌面"
+        case .floating: return "悬浮置顶"
         }
-        return item
+    }
+}
+
+enum LaunchAgentManager {
+    static let label = "local.tingji.widget"
+
+    static var plistURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/LaunchAgents/\(label).plist")
+    }
+
+    static var isEnabled: Bool {
+        FileManager.default.fileExists(atPath: plistURL.path)
+    }
+
+    static func installedExecutablePath() -> String {
+        let standardPath = "/Applications/听记挂件.app/Contents/MacOS/TingjiWidget"
+        if FileManager.default.isExecutableFile(atPath: standardPath) {
+            return standardPath
+        }
+        return Bundle.main.executablePath ?? standardPath
+    }
+
+    @discardableResult
+    static func setEnabled(_ enabled: Bool) -> Bool {
+        let fm = FileManager.default
+        if enabled {
+            let dir = plistURL.deletingLastPathComponent()
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            let execPath = installedExecutablePath()
+            let plist: [String: Any] = [
+                "Label": label,
+                "ProgramArguments": [execPath],
+                "RunAtLoad": true,
+                "KeepAlive": ["Crashed": true],
+                "LimitLoadToSessionType": "Aqua",
+                "ProcessType": "Interactive",
+            ]
+            guard let data = try? PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0) else {
+                return false
+            }
+            do {
+                try data.write(to: plistURL, options: .atomic)
+                return true
+            } catch {
+                return false
+            }
+        } else {
+            if fm.fileExists(atPath: plistURL.path) {
+                try? fm.removeItem(at: plistURL)
+            }
+            return true
+        }
     }
 }
 
@@ -1019,17 +1015,35 @@ struct VisualEffectBackground: NSViewRepresentable {
 }
 
 struct WidgetCardView: View {
+    @Environment(\.colorScheme) private var colorScheme
     @ObservedObject var manager: TingjiServiceManager
+    var placementMode: WidgetPlacementMode
+    var autoStartEnabled: Bool
     var onOpenHome: () -> Void
     var onOpenLive: () -> Void
+    var onTogglePlacement: () -> Void
+    var onResetPosition: () -> Void
+    var onToggleAutoStart: () -> Void
     var onHide: () -> Void
+
+    private var primaryBg: Color {
+        colorScheme == .dark
+            ? Color(red: 0.96, green: 0.96, blue: 0.97)
+            : Color(red: 0.09, green: 0.09, blue: 0.11)
+    }
+
+    private var primaryFg: Color {
+        colorScheme == .dark
+            ? Color(red: 0.07, green: 0.07, blue: 0.09)
+            : Color.white
+    }
 
     private var statusColor: Color {
         switch manager.state {
-        case .running: return Color(red: 0.20, green: 0.78, blue: 0.35)
-        case .starting, .stopping: return Color(red: 1.0, green: 0.62, blue: 0.04)
-        case .error: return Color(red: 1.0, green: 0.27, blue: 0.23)
-        case .stopped: return Color.secondary.opacity(0.6)
+        case .running: return Color(red: 0.09, green: 0.64, blue: 0.29)
+        case .starting, .stopping: return Color(red: 0.85, green: 0.47, blue: 0.02)
+        case .error: return Color(red: 0.86, green: 0.15, blue: 0.15)
+        case .stopped: return Color.secondary.opacity(0.55)
         }
     }
 
@@ -1042,7 +1056,7 @@ struct WidgetCardView: View {
         case .stopping:
             return "正在关闭服务…"
         case .stopped:
-            return "已停止 · 纯本地"
+            return "已停止 · \(placementMode.displayName)"
         case .error:
             return "启动异常，点击查看日志"
         }
@@ -1089,16 +1103,26 @@ struct WidgetCardView: View {
 
                     Spacer()
 
-                    Button(action: onHide) {
-                        Image(systemName: "minus")
-                            .font(.system(size: 10.5, weight: .bold))
-                            .foregroundColor(.secondary)
-                            .frame(width: 22, height: 22)
-                            .background(Color.primary.opacity(0.06))
-                            .clipShape(Circle())
+                    Button(action: onTogglePlacement) {
+                        Image(systemName: placementMode == .floating ? "pin.fill" : "pin")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundColor(placementMode == .floating ? .primary : .secondary)
+                            .frame(width: 24, height: 24)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(Color.primary.opacity(placementMode == .floating ? 0.10 : 0.04))
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .strokeBorder(Color.primary.opacity(placementMode == .floating ? 0.16 : 0.08), lineWidth: 0.8)
+                            )
                     }
                     .buttonStyle(.plain)
-                    .help("收起到顶部菜单栏")
+                    .help(
+                        placementMode == .desktop
+                            ? "当前常驻桌面壁纸层（不挡窗口）· 点击切换为悬浮置顶"
+                            : "当前悬浮置顶 · 点击切回常驻桌面壁纸层"
+                    )
                 }
 
                 Button(action: { manager.toggleService() }) {
@@ -1109,26 +1133,22 @@ struct WidgetCardView: View {
                                 .scaleEffect(0.8)
                         } else {
                             Image(systemName: manager.state.isRunning ? "power" : "play.fill")
-                                .font(.system(size: 12, weight: .semibold))
+                                .font(.system(size: 11.5, weight: .semibold))
                         }
                         Text(actionButtonTitle)
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(.system(size: 12.5, weight: .semibold))
                     }
                     .frame(maxWidth: .infinity)
-                    .frame(height: 34)
-                    .foregroundColor(manager.state.isRunning ? .primary : .white)
+                    .frame(height: 33)
+                    .foregroundColor(manager.state.isRunning ? .primary : primaryFg)
                     .background(
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .fill(
-                                manager.state.isRunning
-                                    ? Color.primary.opacity(0.10)
-                                    : Color(red: 0.16, green: 0.52, blue: 0.96)
-                            )
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(manager.state.isRunning ? Color.primary.opacity(0.06) : primaryBg)
                     )
                     .overlay(
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
                             .strokeBorder(
-                                manager.state.isRunning ? Color.primary.opacity(0.12) : Color.clear,
+                                manager.state.isRunning ? Color.primary.opacity(0.14) : Color.clear,
                                 lineWidth: 1
                             )
                     )
@@ -1136,7 +1156,7 @@ struct WidgetCardView: View {
                 .buttonStyle(.plain)
                 .disabled(manager.state.isBusy)
 
-                HStack(spacing: 8) {
+                HStack(spacing: 7) {
                     QuickActionButton(
                         title: "打开听记",
                         systemImage: "macwindow",
@@ -1153,11 +1173,33 @@ struct WidgetCardView: View {
             .padding(.vertical, 13)
         }
         .frame(width: 248, height: 138)
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.8)
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
         )
+        .contextMenu {
+            Button(placementMode == .desktop ? "切换为悬浮置顶" : "切换为贴在桌面（不挡窗口）") {
+                onTogglePlacement()
+            }
+            Button("归位到主屏右上角") {
+                onResetPosition()
+            }
+            Button(autoStartEnabled ? "✓ 开机自动进驻桌面" : "开机自动进驻桌面") {
+                onToggleAutoStart()
+            }
+            Divider()
+            Button("暂时隐藏到顶部菜单栏") {
+                onHide()
+            }
+            Divider()
+            Button("查看运行日志") {
+                manager.openLogFile()
+            }
+            Button("打开项目目录") {
+                manager.openProjectFolder()
+            }
+        }
     }
 }
 
@@ -1206,7 +1248,9 @@ final class FloatingWidgetPanel: NSPanel {
         hasShadow = true
         isMovableByWindowBackground = true
         hidesOnDeactivate = false
-        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        canHide = false
+        isReleasedWhenClosed = false
+        collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
     }
 
     override var canBecomeKey: Bool { true }
@@ -1217,29 +1261,48 @@ final class FloatingWidgetPanel: NSPanel {
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    private static let revealNotification = Notification.Name("local.tingji.widget.reveal")
+    private static let widgetSize = NSSize(width: 248, height: 138)
+
     private var manager: TingjiServiceManager!
     private var mainWindowController: TingjiMainWindowController!
     private var panel: FloatingWidgetPanel!
+    private var hostingView: NSHostingView<WidgetCardView>?
     private var statusItem: NSStatusItem!
     private var cancellables = Set<AnyCancellable>()
 
     private let posXKey = "tingji.widget.posX"
     private let posYKey = "tingji.widget.posY"
-    private let alwaysOnTopKey = "tingji.widget.alwaysOnTop"
+    private let placementModeKey = "tingji.widget.placementMode"
 
-    private var alwaysOnTop: Bool {
+    private var placementMode: WidgetPlacementMode {
         get {
-            if UserDefaults.standard.object(forKey: alwaysOnTopKey) == nil { return true }
-            return UserDefaults.standard.bool(forKey: alwaysOnTopKey)
+            if let raw = UserDefaults.standard.string(forKey: placementModeKey),
+               let mode = WidgetPlacementMode(rawValue: raw) {
+                return mode
+            }
+            return .desktop
         }
         set {
-            UserDefaults.standard.set(newValue, forKey: alwaysOnTopKey)
-            applyWindowLevel()
+            UserDefaults.standard.set(newValue.rawValue, forKey: placementModeKey)
+            applyPlacementMode()
+            refreshWidgetContent()
             rebuildMenu()
         }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // 单实例保护：若已有实例在运行，通知其显形并退出重复实例
+        let myBundleId = Bundle.main.bundleIdentifier ?? "local.tingji.widget"
+        let myPid = ProcessInfo.processInfo.processIdentifier
+        let others = NSRunningApplication.runningApplications(withBundleIdentifier: myBundleId)
+            .filter { $0.processIdentifier != myPid }
+        if !others.isEmpty {
+            DistributedNotificationCenter.default().post(name: Self.revealNotification, object: nil)
+            NSApp.terminate(nil)
+            return
+        }
+
         let projectDir = Bundle.main.object(forInfoDictionaryKey: "TingjiProjectDir") as? String
             ?? ProcessInfo.processInfo.environment["TINGJI_PROJECT_DIR"]
             ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Tingji").path
@@ -1249,6 +1312,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         mainWindowController = TingjiMainWindowController(manager: manager)
         setupFloatingPanel()
         setupStatusItem()
+
+        DistributedNotificationCenter.default().addObserver(
+            self,
+            selector: #selector(handleExternalReveal),
+            name: Self.revealNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleScreenParametersChanged),
+            name: NSApplication.didChangeScreenParametersNotification,
+            object: nil
+        )
 
         manager.$state
             .receive(on: RunLoop.main)
@@ -1260,9 +1336,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        revealWidget()
+        return true
+    }
+
+    @objc private func handleExternalReveal() {
+        revealWidget()
+    }
+
+    @objc private func handleScreenParametersChanged() {
+        ensurePanelOnScreen()
+    }
+
+    private func revealWidget() {
+        ensurePanelOnScreen()
+        applyPlacementMode()
         panel?.orderFront(nil)
         rebuildMenu()
-        return true
     }
 
     // 注册基础 Edit/Window 菜单，确保内置窗口里 Cmd+C/V/X/A/Z/W/R 均生效
@@ -1299,14 +1389,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         NSApp.mainMenu = mainMenu
     }
 
-    private func setupFloatingPanel() {
-        let size = NSSize(width: 248, height: 138)
-        let origin = loadSavedOrigin(for: size)
-        panel = FloatingWidgetPanel(contentRect: NSRect(origin: origin, size: size))
-        panel.delegate = self
-
-        let rootView = WidgetCardView(
+    private func makeWidgetCardView() -> WidgetCardView {
+        WidgetCardView(
             manager: manager,
+            placementMode: placementMode,
+            autoStartEnabled: LaunchAgentManager.isEnabled,
             onOpenHome: { [weak self] in
                 guard let self = self else { return }
                 self.mainWindowController.open(url: self.manager.endpoint.baseURL, mode: .full)
@@ -1315,16 +1402,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 guard let self = self else { return }
                 self.mainWindowController.open(url: self.manager.endpoint.liveURL, mode: .companion)
             },
+            onTogglePlacement: { [weak self] in
+                guard let self = self else { return }
+                self.placementMode = (self.placementMode == .desktop) ? .floating : .desktop
+            },
+            onResetPosition: { [weak self] in
+                self?.menuResetPosition()
+            },
+            onToggleAutoStart: { [weak self] in
+                self?.menuToggleAutoStart()
+            },
             onHide: { [weak self] in
                 self?.toggleWidgetVisibility()
             }
         )
-        let hostingView = NSHostingView(rootView: rootView)
-        hostingView.frame = NSRect(origin: .zero, size: size)
-        panel.contentView = hostingView
+    }
 
-        applyWindowLevel()
+    private func refreshWidgetContent() {
+        hostingView?.rootView = makeWidgetCardView()
+    }
+
+    private func setupFloatingPanel() {
+        let size = Self.widgetSize
+        let origin = loadSavedOrigin(for: size)
+        panel = FloatingWidgetPanel(contentRect: NSRect(origin: origin, size: size))
+        panel.delegate = self
+
+        let view = NSHostingView(rootView: makeWidgetCardView())
+        view.frame = NSRect(origin: .zero, size: size)
+        hostingView = view
+        panel.contentView = view
+
+        applyPlacementMode()
         panel.orderFront(nil)
+    }
+
+    private func isRectVisiblyOnScreen(_ rect: NSRect) -> Bool {
+        NSScreen.screens.contains { screen in
+            let intersection = screen.visibleFrame.intersection(rect)
+            return !intersection.isNull && intersection.width >= 60 && intersection.height >= 40
+        }
+    }
+
+    private func defaultPrimaryOrigin(for size: NSSize) -> NSPoint {
+        if let screen = NSScreen.screens.first ?? NSScreen.main {
+            let vf = screen.visibleFrame
+            return NSPoint(x: vf.maxX - size.width - 24, y: vf.maxY - size.height - 24)
+        }
+        return NSPoint(x: 900, y: 700)
     }
 
     private func loadSavedOrigin(for size: NSSize) -> NSPoint {
@@ -1334,15 +1459,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let y = defaults.double(forKey: posYKey)
             let point = NSPoint(x: x, y: y)
             let rect = NSRect(origin: point, size: size)
-            if NSScreen.screens.contains(where: { $0.visibleFrame.intersects(rect) }) {
+            if isRectVisiblyOnScreen(rect) {
                 return point
             }
         }
-        if let screen = NSScreen.main {
-            let vf = screen.visibleFrame
-            return NSPoint(x: vf.maxX - size.width - 24, y: vf.maxY - size.height - 24)
+        return defaultPrimaryOrigin(for: size)
+    }
+
+    private func ensurePanelOnScreen() {
+        guard let panel = panel else { return }
+        if !isRectVisiblyOnScreen(panel.frame) {
+            let origin = defaultPrimaryOrigin(for: panel.frame.size)
+            panel.setFrameOrigin(origin)
+            UserDefaults.standard.set(origin.x, forKey: posXKey)
+            UserDefaults.standard.set(origin.y, forKey: posYKey)
         }
-        return NSPoint(x: 900, y: 700)
     }
 
     func windowDidMove(_ notification: Notification) {
@@ -1351,8 +1482,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         UserDefaults.standard.set(origin.y, forKey: posYKey)
     }
 
-    private func applyWindowLevel() {
-        panel?.level = alwaysOnTop ? .floating : .normal
+    private func applyPlacementMode() {
+        guard let panel = panel else { return }
+        switch placementMode {
+        case .desktop:
+            let desktopWidgetLevel = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopIconWindow)) + 2)
+            panel.level = desktopWidgetLevel
+            panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
+        case .floating:
+            panel.level = .floating
+            panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        }
+        if panel.isVisible {
+            panel.orderFront(nil)
+        }
     }
 
     private func setupStatusItem() {
@@ -1394,7 +1537,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case .stopping:
             statusText = "◐ 正在关闭…"
         case .stopped:
-            statusText = "○ 已停止"
+            statusText = "○ 已停止（\(placementMode.displayName)）"
         case .error(let msg):
             statusText = "✕ 异常: \(msg.prefix(28))"
         }
@@ -1424,23 +1567,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         menu.addItem(.separator())
 
+        let desktopModeItem = NSMenuItem(title: "贴在桌面壁纸层（不挡窗口）", action: #selector(menuSetDesktopMode), keyEquivalent: "")
+        desktopModeItem.target = self
+        desktopModeItem.state = (placementMode == .desktop) ? .on : .off
+        menu.addItem(desktopModeItem)
+
+        let floatingModeItem = NSMenuItem(title: "始终悬浮置顶", action: #selector(menuSetFloatingMode), keyEquivalent: "")
+        floatingModeItem.target = self
+        floatingModeItem.state = (placementMode == .floating) ? .on : .off
+        menu.addItem(floatingModeItem)
+
         let visible = panel?.isVisible ?? false
         let showWidget = NSMenuItem(
-            title: visible ? "隐藏桌面挂件" : "显示桌面挂件",
+            title: visible ? "暂时隐藏桌面组件" : "显示桌面组件",
             action: #selector(menuToggleWidget),
             keyEquivalent: "w"
         )
         showWidget.target = self
         menu.addItem(showWidget)
 
-        let pinItem = NSMenuItem(title: "桌面挂件置顶显示", action: #selector(menuTogglePin), keyEquivalent: "")
-        pinItem.target = self
-        pinItem.state = alwaysOnTop ? .on : .off
-        menu.addItem(pinItem)
-
-        let resetPos = NSMenuItem(title: "重置挂件位置到右上角", action: #selector(menuResetPosition), keyEquivalent: "")
+        let resetPos = NSMenuItem(title: "归位到主屏右上角", action: #selector(menuResetPosition), keyEquivalent: "")
         resetPos.target = self
         menu.addItem(resetPos)
+
+        let autoStartItem = NSMenuItem(title: "开机自动进驻桌面", action: #selector(menuToggleAutoStart), keyEquivalent: "")
+        autoStartItem.target = self
+        autoStartItem.state = LaunchAgentManager.isEnabled ? .on : .off
+        menu.addItem(autoStartItem)
 
         menu.addItem(.separator())
 
@@ -1454,11 +1607,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         menu.addItem(.separator())
 
-        let quitOnly = NSMenuItem(title: "退出挂件（保留后台服务）", action: #selector(menuQuitKeepService), keyEquivalent: "q")
+        let quitOnly = NSMenuItem(title: "退出桌面组件（保留后台服务）", action: #selector(menuQuitKeepService), keyEquivalent: "q")
         quitOnly.target = self
         menu.addItem(quitOnly)
 
-        let stopAndQuit = NSMenuItem(title: "停止服务并退出挂件", action: #selector(menuStopAndQuit), keyEquivalent: "")
+        let stopAndQuit = NSMenuItem(title: "停止服务并退出桌面组件", action: #selector(menuStopAndQuit), keyEquivalent: "")
         stopAndQuit.target = self
         menu.addItem(stopAndQuit)
 
@@ -1489,16 +1642,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         toggleWidgetVisibility()
     }
 
-    @objc private func menuTogglePin() {
-        alwaysOnTop.toggle()
+    @objc private func menuSetDesktopMode() {
+        placementMode = .desktop
+        if !(panel?.isVisible ?? false) {
+            revealWidget()
+        }
+    }
+
+    @objc private func menuSetFloatingMode() {
+        placementMode = .floating
+        if !(panel?.isVisible ?? false) {
+            revealWidget()
+        }
+    }
+
+    @objc private func menuToggleAutoStart() {
+        LaunchAgentManager.setEnabled(!LaunchAgentManager.isEnabled)
+        refreshWidgetContent()
+        rebuildMenu()
     }
 
     @objc private func menuResetPosition() {
         UserDefaults.standard.removeObject(forKey: posXKey)
         UserDefaults.standard.removeObject(forKey: posYKey)
         if let panel = panel {
-            let origin = loadSavedOrigin(for: panel.frame.size)
+            let origin = defaultPrimaryOrigin(for: panel.frame.size)
             panel.setFrameOrigin(origin)
+            UserDefaults.standard.set(origin.x, forKey: posXKey)
+            UserDefaults.standard.set(origin.y, forKey: posYKey)
+            applyPlacementMode()
             panel.orderFront(nil)
             rebuildMenu()
         }
@@ -1532,6 +1704,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if panel.isVisible {
             panel.orderOut(nil)
         } else {
+            ensurePanelOnScreen()
+            applyPlacementMode()
             panel.orderFront(nil)
         }
         rebuildMenu()

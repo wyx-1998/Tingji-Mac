@@ -4,51 +4,53 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>实时记录 · 听记</title>
-  <link rel="stylesheet" href="/static/style.css?v=26">
+  <link rel="stylesheet" href="/static/style.css?v=28">
 </head>
 <body class="live-page">
-  <header>
-    <h1>
-      <a href="/" class="brand">
-        <span class="brand-mark" aria-hidden="true">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><line x1="4" y1="10" x2="4" y2="14"/><line x1="8" y1="7" x2="8" y2="17"/><line x1="12" y1="4" x2="12" y2="20"/><line x1="16" y1="7" x2="16" y2="17"/><line x1="20" y1="10" x2="20" y2="14"/></svg>
-        </span>
-        实时记录
+  <header class="top-chrome">
+    <div class="chrome-left">
+      <span class="chrome-vsep" aria-hidden="true"></span>
+      <a href="/" class="chrome-icon-btn" title="会议列表" aria-label="会议列表">
+        <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="15" y2="12"/><line x1="4" y1="17" x2="18" y2="17"/></svg>
       </a>
-    </h1>
-    <div class="header-right">
-      <a href="/" class="header-btn">会议列表</a>
+      <span class="chrome-crumb">实时记录</span>
+    </div>
+    <div class="chrome-right">
+      <button id="live-refresh-minutes-btn" class="chrome-icon-btn" type="button" title="立即刷新实时纪要" aria-label="刷新实时纪要">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+      </button>
+      <button class="chrome-icon-btn native-only" data-win-action="toggleMode" type="button" title="展开宽屏双栏" aria-label="切换宽窄模式">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+      </button>
+      <button class="chrome-icon-btn native-only" data-win-action="togglePin" type="button" title="窗口置顶" aria-label="窗口置顶">
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>
+      </button>
+      <button class="chrome-icon-btn" data-menu-toggle="live-more-menu" type="button" title="更多操作" aria-label="更多操作">
+        <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/></svg>
+      </button>
+      <div id="live-more-menu" class="chrome-popover hidden">
+        <button id="live-copy-minutes-btn" class="chrome-pop-item" type="button">复制实时纪要</button>
+        <button id="live-copy-btn" class="chrome-pop-item" type="button">复制实时字幕</button>
+      </div>
     </div>
   </header>
 
   <main class="live-shell">
-    <section class="live-top-panel">
-      <div class="live-controls">
-        <input id="live-title" type="text" placeholder="会议标题（留空自动按时间命名）" aria-label="会议标题">
-        <button id="live-start" class="live-btn-start" type="button">开始记录</button>
-        <button id="live-stop" class="live-btn-stop hidden" type="button" disabled>停止保存</button>
-      </div>
-      <div id="live-mode-bar" class="live-mode-bar hidden" role="radiogroup" aria-label="收音来源">
-        <button type="button" class="live-mode-btn active" data-mode="both" title="同时录制腾讯会议对方声音和自己的麦克风">双路（会议+麦）</button>
-        <button type="button" class="live-mode-btn" data-mode="system" title="仅录制电脑系统/腾讯会议输出声音">仅系统声</button>
-        <button type="button" class="live-mode-btn" data-mode="mic" title="仅录制本机麦克风（适合线下开会）">仅麦克风</button>
-      </div>
-      <div class="live-status-row">
-        <div class="live-status-left">
-          <span id="live-rec-dot" class="live-rec-dot"></span>
+    <section class="live-doc-header">
+      <input id="live-title" class="live-title-input" type="text" placeholder="输入会议标题（留空按时间命名）" aria-label="会议标题">
+      <div class="live-meta-row">
+        <div class="live-meta-left">
+          <div id="live-mode-bar" class="live-mode-wrap hidden">
+            <button id="live-mode-trigger" class="live-mode-trigger" type="button" data-menu-toggle="live-mode-menu">双路 · 会议+麦 ▾</button>
+            <div id="live-mode-menu" class="live-mode-menu chrome-popover hidden" role="radiogroup" aria-label="收音来源">
+              <button type="button" class="live-mode-btn active" data-mode="both" data-label="双路 · 会议+麦">双路（会议+麦）</button>
+              <button type="button" class="live-mode-btn" data-mode="system" data-label="仅系统声">仅系统声（腾讯会议）</button>
+              <button type="button" class="live-mode-btn" data-mode="mic" data-label="仅麦克风">仅麦克风（线下）</button>
+            </div>
+          </div>
           <span id="live-status-line" class="live-status">就绪 · 挂在腾讯会议旁即可开录</span>
         </div>
-        <div id="live-timer" class="live-timer hidden">00:00</div>
-      </div>
-      <div id="live-meters" class="live-meters hidden">
-        <div class="meter-item" id="meter-sys-wrap">
-          <span class="meter-label">系统</span>
-          <div class="meter-track"><div id="meter-sys-fill" class="meter-fill meter-sys"></div></div>
-        </div>
-        <div class="meter-item" id="meter-mic-wrap">
-          <span class="meter-label">麦克风</span>
-          <div class="meter-track"><div id="meter-mic-fill" class="meter-fill meter-mic"></div></div>
-        </div>
+        <span id="live-minutes-meta" class="lm-meta"></span>
       </div>
       <div id="live-perm-banner" class="live-perm-banner hidden">
         <span id="live-perm-text"></span>
@@ -56,27 +58,74 @@
       </div>
     </section>
 
-    <section class="live-stream-card">
-      <div class="live-stream-head">
-        <span>实时字幕流</span>
-        <button id="live-copy-btn" class="mini" type="button">复制字幕</button>
+    <section class="live-workspace">
+      <div class="live-panes">
+        <section id="live-pane-minutes" class="live-pane" role="tabpanel">
+          <div class="live-col-label">实时纪要</div>
+          <div class="live-pane-scroll">
+            <div id="live-minutes-body">
+              <div class="live-placeholder">
+                开始记录后，约 20–30 秒起自动滚动提炼实时纪要<br>
+                含核心进展、要点、结论与待办，停录后自动衔接终版
+              </div>
+            </div>
+            <div class="live-notes-inline">
+              <div id="live-notes-list" class="live-notes-list hidden"></div>
+              <div class="live-note-bar">
+                <input id="live-note-input" type="text" placeholder="会中速记重点（回车融入下轮纪要）…" aria-label="会中速记">
+                <button id="live-note-add" class="live-note-kbd" type="button" title="添加速记">↵</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section id="live-pane-lines" class="live-pane active" role="tabpanel">
+          <div class="live-col-label">实时字幕</div>
+          <div class="live-pane-scroll">
+            <ul id="live-lines" class="live-lines">
+              <li class="live-placeholder">点击下方悬浮胶囊「开始记录」<br>开会时的实时语音会在这里逐句滚动</li>
+            </ul>
+          </div>
+        </section>
       </div>
-      <ul id="live-lines" class="live-lines">
-        <li class="live-placeholder">点击上方「开始记录」授权麦克风<br>开会时的实时语音会在这里逐句滚动</li>
-      </ul>
     </section>
 
-    <section class="live-notes-box">
-      <div id="live-notes-list" class="live-notes-list hidden"></div>
-      <div class="live-note-input-row">
-        <input id="live-note-input" type="text" placeholder="会中速记重点（回车添加，会后自动带入会议笔记）…" aria-label="会中速记">
-        <button id="live-note-add" class="mini" type="button">记一条</button>
+    <!-- 底部悬浮声波胶囊（Granola Floating Pill） -->
+    <div class="pill-dock">
+      <div class="floating-pill">
+        <button id="live-start" class="pill-start-btn" type="button">
+          <span class="pill-start-dot" aria-hidden="true"></span>
+          <span>开始记录</span>
+        </button>
+
+        <div id="live-rec-active" class="hidden" style="display:inline-flex;align-items:center;">
+          <div id="live-eq" class="live-eq" aria-hidden="true">
+            <span></span><span></span><span></span>
+          </div>
+          <span id="live-timer" class="live-timer">00:00</span>
+        </div>
+
+        <span class="pill-sep pill-tab-group" aria-hidden="true"></span>
+        <div class="pill-tab-group" style="display:inline-flex;align-items:center;gap:2px;" role="tablist" aria-label="实时视图切换">
+          <button id="live-tab-minutes" class="pill-tab live-pane-tab" type="button" role="tab" data-pane="minutes">
+            <span>纪要</span>
+            <span id="live-minutes-dot" class="lm-dot hidden" aria-hidden="true"></span>
+          </button>
+          <button id="live-tab-lines" class="pill-tab live-pane-tab active" type="button" role="tab" data-pane="lines">
+            <span>字幕</span>
+            <span id="live-lines-count" class="lm-count hidden">0</span>
+          </button>
+        </div>
+
+        <button id="live-stop" class="pill-stop-btn hidden" type="button" disabled title="停止记录并生成终版纪要" aria-label="停止记录">
+          <svg width="9" height="9" viewBox="0 0 12 12" fill="currentColor"><rect x="1.5" y="1.5" width="9" height="9" rx="2"/></svg>
+        </button>
       </div>
-    </section>
+    </div>
   </main>
 
   <script src="/static/access.js?v=1"></script>
-  <script src="/static/common.js?v=5"></script>
-  <script src="/static/live.js?v=17"></script>
+  <script src="/static/common.js?v=6"></script>
+  <script src="/static/live.js?v=20"></script>
 </body>
 </html>

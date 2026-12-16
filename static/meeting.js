@@ -176,11 +176,12 @@ function renderSummaryJson(d) {
   if (d.summary) {
     html += `<div class="sum-overview-card"><div class="sum-overview-label">核心概览</div><p class="sum-overview">${escapeHtml(applySpkToText(d.summary))}</p></div>`;
   }
+  html += section('核心要点', d.key_points, 'sec-keypoints');
   html += section('关键决议', d.decisions, 'sec-decisions');
   html += section('待办事项', d.action_items, 'sec-actions');
   html += section('待讨论问题', d.open_questions, 'sec-questions');
   html += '</div>';
-  return (d.summary || (d.decisions && d.decisions.length) || (d.action_items && d.action_items.length) || (d.open_questions && d.open_questions.length))
+  return (d.summary || (d.key_points && d.key_points.length) || (d.decisions && d.decisions.length) || (d.action_items && d.action_items.length) || (d.open_questions && d.open_questions.length))
     ? html : '<p class="empty-state">（暂无总结）</p>';
 }
 
@@ -199,6 +200,7 @@ function buildCopyMinutesText() {
         lines.push(`${prefix}${applySpkToText(text)}`);
       }
     };
+    fmtList('核心要点', currentSummaryJson.key_points, '- ');
     fmtList('关键决议', currentSummaryJson.decisions, '- ');
     fmtList('待办事项', currentSummaryJson.action_items, '- [ ] ');
     fmtList('待讨论问题', currentSummaryJson.open_questions, '- ');
@@ -881,6 +883,14 @@ if (spkFilterBadge) {
 
 function renderSpeakersBar(count) {
   const bar = document.getElementById('speakers-bar');
+  if (!count) {
+    bar.innerHTML = '';
+    bar.classList.add('hidden');
+    const mergeBtn = document.getElementById('merge-speakers-btn');
+    if (mergeBtn) mergeBtn.classList.add('hidden');
+    return;
+  }
+  bar.classList.remove('hidden');
   bar.innerHTML = '<span class="label">说话人</span>';
   for (let i = 0; i < count; i++) {
     const chip = document.createElement('span');
@@ -1676,8 +1686,27 @@ async function refreshLog() {
 const STATUS_POLL_MS = 2500;
 let statusTimer = null;
 // isProcessingStatus / PROCESSING_STATUSES 见 common.js（§7 收敛）
+let liveMinutesDraft = false;
+
+function updateLiveDraftBanner() {
+  const banner = document.getElementById('live-draft-banner');
+  const txt = document.getElementById('live-draft-text');
+  if (!banner || !txt) return;
+  const show = !!(liveMinutesDraft && (currentSummaryJson || currentSummary) && isProcessingStatus(currentStatus));
+  banner.classList.toggle('hidden', !show);
+  if (!show) return;
+  const stageMap = {
+    asr_running: '后台正在离线二次精转（说话人分离），完成后将自动生成终版纪要…',
+    llm_polishing: '后台正在润色逐字稿与切分议题时间轴，完成后自动更新为终版纪要…',
+    llm_summarizing: '后台正在生成终版会议纪要，马上自动刷新…',
+    llm_topics: '终版纪要已就绪，正在完善议题时间轴…',
+  };
+  txt.textContent = '当前展示会中实时纪要（初版）· ' + (stageMap[currentStatus] || '后台正在自动生成终版纪要…');
+}
+
 function pollStatusIfProcessing() {
   if (statusTimer) clearTimeout(statusTimer);
+  updateLiveDraftBanner();
   if (!isProcessingStatus(currentStatus)) return;
   statusTimer = setTimeout(async () => {
     statusTimer = null;
@@ -1686,13 +1715,17 @@ function pollStatusIfProcessing() {
       if (!r.ok) return;
       const data = await r.json();
       const st = (data.meta || {}).status;
+      liveMinutesDraft = !!(data.meta && data.meta.live_minutes_draft);
       if (st && st !== currentStatus) {
         currentStatus = st;
         const metaEl = document.getElementById('m-meta');
-        if (metaEl) {
-          // 轻量更新状态徽文，避免整页闪烁；终态交给 reload 全量刷新
-          metaEl.textContent = metaEl.textContent.replace(/（[^）]*）\s*$/, '').trimEnd();
+        if (metaEl && data.meta) {
+          const durationStr = data.meta.duration_ms
+            ? `${Math.floor(data.meta.duration_ms/60000)}分${Math.floor((data.meta.duration_ms%60000)/1000)}秒`
+            : '--';
+          metaEl.textContent = `${fmtDate(data.meta.created_at)} · ${durationStr} · ${data.meta.spk_count || 0} 人 · ${statusLabel(st)}`;
         }
+        updateLiveDraftBanner();
       }
       if (!isProcessingStatus(st)) {
         location.reload();
@@ -1749,6 +1782,8 @@ async function load() {
       pwEl.classList.add('hidden');
     }
     currentStatus = meta.status;
+    liveMinutesDraft = !!meta.live_minutes_draft;
+    updateLiveDraftBanner();
     const retryBtn = document.getElementById('retry-btn');
     const processing = PROCESSING_STATUSES;
     if (!processing.includes(meta.status)) {
