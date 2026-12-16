@@ -139,7 +139,12 @@
 }
 
 * { box-sizing: border-box; }
-html { -webkit-text-size-adjust: 100%; }
+html {
+  -webkit-text-size-adjust: 100%;
+  height: 100%;
+  overflow: hidden;
+  overscroll-behavior: none;
+}
 
 body {
   margin: 0;
@@ -149,13 +154,24 @@ body {
   line-height: 1.6;
   font-size: 14px;
   -webkit-font-smoothing: antialiased;
-  min-height: 100vh;
+  height: 100%;
+  overflow: hidden;
+  overscroll-behavior: none;
+  display: flex;
+  flex-direction: column;
+}
+
+.home-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
 }
 
 .hidden { display: none !important; }
 .tabular { font-variant-numeric: tabular-nums; }
 
-/* === 40px 统一融合顶栏（原生交通灯安全区 + 1px 建筑底线） === */
+/* === 40px 统一融合顶栏（锁死在顶部，永不随滚动与交通灯分离） === */
 header,
 .top-chrome {
   background: var(--chrome);
@@ -166,8 +182,7 @@ header,
   justify-content: space-between;
   align-items: center;
   gap: 8px;
-  position: sticky;
-  top: 0;
+  position: relative;
   z-index: 120;
   border-bottom: 1px solid var(--border);
   user-select: none;
@@ -283,6 +298,15 @@ body.tingji-native .native-only {
   background: var(--border-soft);
   margin: 4px 2px;
 }
+.chrome-popover > .chrome-pop-sep:first-child,
+.chrome-popover > .hidden + .chrome-pop-sep,
+.chrome-popover > .hidden + .hidden + .chrome-pop-sep {
+  display: none;
+}
+/* 只要前面有任意未隐藏项，就保留分隔线 */
+.chrome-popover > :not(.hidden):not(.chrome-pop-sep) ~ .chrome-pop-sep {
+  display: block;
+}
 .chrome-pop-row {
   display: flex;
   align-items: center;
@@ -377,13 +401,20 @@ header h1 .brand-sub {
   border-color: var(--border-strong);
 }
 
-/* 局域网访问 chip */
+/* 局域网访问 chip（宽屏显示，窄窗自动隐藏防挤压） */
 .header-access {
   display: flex;
   align-items: center;
   gap: 6px;
-  font-size: 11.5px;
+  font-size: 11px;
   font-family: var(--font-mono);
+  margin-right: 4px;
+}
+@media (max-width: 780px) {
+  .header-access { display: none !important; }
+}
+@media (max-width: 520px) {
+  header h1 .brand-sub { display: none; }
 }
 .header-access .access-label {
   color: var(--ink-faint);
@@ -510,8 +541,8 @@ input[type=text]:focus, input[type=password]:focus, input[type=number]:focus, te
   flex-wrap: wrap;
   padding: 10px 14px;
   margin-bottom: 14px;
-  background: var(--accent-soft);
-  border: 1px solid rgba(37, 99, 235, 0.22);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
   border-radius: var(--r-md);
   font-size: 12.5px;
   color: var(--ink-soft);
@@ -567,7 +598,7 @@ input[type=text]:focus, input[type=password]:focus, input[type=number]:focus, te
   font-weight: 600;
   padding: 3px 9px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.18);
+  background: rgba(128, 128, 128, 0.20);
   backdrop-filter: blur(6px);
 }
 .live-dot {
@@ -584,7 +615,8 @@ input[type=text]:focus, input[type=password]:focus, input[type=number]:focus, te
 }
 .live-launch-desc {
   font-size: 12px;
-  color: rgba(255, 255, 255, 0.85);
+  color: var(--accent-fg);
+  opacity: 0.78;
   line-height: 1.45;
 }
 
@@ -728,7 +760,7 @@ input[type=text]:focus, input[type=password]:focus, input[type=number]:focus, te
   padding: 5px 10px !important;
   font-size: 12.5px !important;
   background: var(--surface-2) !important;
-  border-color: transparent !important;
+  border-color: var(--border) !important;
 }
 .history-search:focus {
   background: var(--surface) !important;

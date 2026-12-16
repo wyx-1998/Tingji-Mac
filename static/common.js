@@ -245,6 +245,10 @@ function promptDialog(message, defaultValue, opts) {
       });
     });
     document.addEventListener('click', (e) => {
+      if (e.target.closest('.chrome-pop-item') || e.target.closest('#export-btn')) {
+        document.querySelectorAll('.chrome-popover').forEach(m => m.classList.add('hidden'));
+        return;
+      }
       if (!e.target.closest('.chrome-popover') && !e.target.closest('[data-menu-toggle]')) {
         document.querySelectorAll('.chrome-popover').forEach(m => m.classList.add('hidden'));
       }

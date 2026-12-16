@@ -698,9 +698,9 @@ header { flex-shrink: 0; }
 .transcript-line .note-btn.has-notes,
 .transcript-line.active .note-btn { opacity: 1; }
 .transcript-line .note-btn.has-notes {
-  color: var(--accent);
-  border-color: rgba(37, 99, 235, 0.35);
-  background: var(--accent-soft);
+  color: var(--ink);
+  border-color: var(--border-strong);
+  background: var(--surface-2);
 }
 
 /* === 整理版 & Markdown === */
@@ -935,7 +935,9 @@ mark.search-hit.current {
 /* 窄边栏伴生适配（≤ 760px） */
 @media (max-width: 760px) {
   .meeting-meta { padding: 12px 14px 10px; }
-  .meeting-sticky { padding: 8px 14px; }
+  .meeting-sticky { padding: 8px 14px; gap: 7px; }
+  .tabs { width: 100%; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .tabs button { padding: 4px 6px; font-size: 12px; text-align: center; white-space: nowrap; }
   .panel { padding: 14px; }
   .compare-grid { grid-template-columns: 1fr; }
   .audio-bar { padding: 7px 12px; gap: 8px; flex-wrap: wrap; }
