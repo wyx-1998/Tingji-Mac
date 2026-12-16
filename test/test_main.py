@@ -1223,3 +1223,23 @@ def test_p0_11_edit_summary_accepts_key_points_only(client):
     assert r.status_code == 200
     saved = storage.get_meeting(mid)["summary_json"]
     assert saved["key_points"] == [{"text": "核心结论一"}]
+
+
+def test_zero_audio_abort_and_disconnect_cleans_ghost_meeting(client, monkeypatch):
+    """未采集任何音频时 abort 或直接断连（如权限未授），直接清理空壳目录，不留「实时中」幽灵记录。"""
+    _ws_fakes(monkeypatch)
+    # 1) abort 分支
+    mid1 = storage.create_live_meeting("ghost-abort")
+    with client.websocket_connect(f"/ws/realtime/{mid1}") as ws:
+        _recv_until_ready(ws)
+        ws.send_text('{"action": "abort"}')
+        assert ws.receive_json()["type"] == "aborted"
+    assert storage.get_meeting(mid1) is None
+    assert mid1 not in main._live_sessions
+
+    # 2) 零音频直接断开（不进宽限期）
+    mid2 = storage.create_live_meeting("ghost-disc")
+    with client.websocket_connect(f"/ws/realtime/{mid2}") as ws:
+        _recv_until_ready(ws)
+    assert storage.get_meeting(mid2) is None
+    assert mid2 not in main._live_sessions

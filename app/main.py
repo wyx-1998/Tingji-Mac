@@ -1159,8 +1159,21 @@ async def set_templates(payload: dict):
 async def delete_meeting(meeting_id: str, keep: bool = False):
     if storage.get_meeting(meeting_id) is None:
         raise HTTPException(404)
-    if meeting_id in _live_sessions:
-        raise HTTPException(409, "该会议正在实时记录中，请先结束记录再删除")
+    sess = _live_sessions.get(meeting_id)
+    if sess is not None:
+        if sess.get("grace_task") is None and not sess.get("closed"):
+            raise HTTPException(409, "该会议正在实时记录中，请先结束记录再删除")
+        # 宽限期暂存态允许用户主动删除：先取消宽限收尾并关闭引擎
+        gt = sess.get("grace_task")
+        if gt is not None:
+            gt.cancel()
+        sess["closed"] = True
+        _cancel_minutes_task(sess)
+        _live_sessions.pop(meeting_id, None)
+        try:
+            await sess["engine"].close()
+        except Exception:
+            pass
     if keep:
         moved = storage.move_to_trash(meeting_id)
         return {"ok": True, "trashed": True, "trash_path": str(moved)}
@@ -1809,6 +1822,7 @@ async def realtime_ws(ws: WebSocket, meeting_id: str):
         sess["minutes_task"] = asyncio.create_task(_worker())
 
     parked = False
+    aborted_empty = False
     try:
         if need_start_engine:
             await _send({"type": "status", "message": "正在预热本地实时语音引擎（约 2 秒）…"})
@@ -1829,6 +1843,10 @@ async def realtime_ws(ws: WebSocket, meeting_id: str):
                     continue
                 if cmd.get("action") == "stop":
                     break
+                if cmd.get("action") == "abort":
+                    if len(engine.pcm_bytes()) == 0 and not engine.snapshot().sentences and not storage.load_notes(meeting_id):
+                        aborted_empty = True
+                    break
                 if cmd.get("action") == "refresh_minutes":
                     snap_now = engine.snapshot()
                     _schedule_live_minutes(snap_now.sentences, force=True)
@@ -1848,21 +1866,35 @@ async def realtime_ws(ws: WebSocket, meeting_id: str):
 
         sess["closed"] = True
         _cancel_minutes_task(sess)
-        final = await engine.finalize()
-        await tasks.finalize_live(meeting_id, stream.result_to_dict(final),
-                                  engine.pcm_bytes(), stream.SAMPLE_RATE, config,
-                                  task_id=live_task_id)
-        await _send({"type": "final", "meeting_id": meeting_id,
-                     "sentences": final.sentences})
-        await ws.close()  # 干净收尾；客户端收到 final 即跳转，但避免裸断 TCP
+        if aborted_empty:
+            storage.delete_meeting(meeting_id)
+            tasks.update(live_task_id, status="done", progress=100, step="未采集音频已取消")
+            await _send({"type": "aborted", "meeting_id": meeting_id})
+            await ws.close()
+        else:
+            final = await engine.finalize()
+            await tasks.finalize_live(meeting_id, stream.result_to_dict(final),
+                                      engine.pcm_bytes(), stream.SAMPLE_RATE, config,
+                                      task_id=live_task_id)
+            await _send({"type": "final", "meeting_id": meeting_id,
+                         "sentences": final.sentences})
+            await ws.close()  # 干净收尾；客户端收到 final 即跳转，但避免裸断 TCP
     except WebSocketDisconnect:
-        # 断线不等于散会：暂存引擎进宽限期，客户端重连即无缝续录；
-        # 超时由 _live_grace_finalize 按现有流程落盘收尾。
-        parked = True
-        sess["disconnect_at"] = time.time()
-        tasks.append_log(meeting_id, "warn",
-                         f"实时连接断开，等待重连（{_LIVE_GRACE_S // 60} 分钟宽限，超时自动保存）")
-        sess["grace_task"] = asyncio.create_task(_live_grace_finalize(meeting_id))
+        if len(engine.pcm_bytes()) == 0 and not engine.snapshot().sentences and not storage.load_notes(meeting_id):
+            # 未收到任何音频/字幕/速记（常见于权限未授予或刚点开就离开）：
+            # 直接清理空壳目录，不进 10 分钟宽限期，也不在历史列表留一堆「实时中」幽灵条。
+            sess["closed"] = True
+            _cancel_minutes_task(sess)
+            storage.delete_meeting(meeting_id)
+            tasks.update(live_task_id, status="done", progress=100, step="未采集音频已清理")
+        else:
+            # 断线不等于散会：暂存引擎进宽限期，客户端重连即无缝续录；
+            # 超时由 _live_grace_finalize 按现有流程落盘收尾。
+            parked = True
+            sess["disconnect_at"] = time.time()
+            tasks.append_log(meeting_id, "warn",
+                             f"实时连接断开，等待重连（{_LIVE_GRACE_S // 60} 分钟宽限，超时自动保存）")
+            sess["grace_task"] = asyncio.create_task(_live_grace_finalize(meeting_id))
     except Exception as e:
         log.exception("realtime ws error")
         sess["closed"] = True

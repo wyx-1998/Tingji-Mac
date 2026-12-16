@@ -29,6 +29,7 @@ let usingNativeCapture = false;
 let latestLiveMinutes = null;
 let liveMinutesVersion = 0;
 let liveSentenceCount = 0;
+let hasSentAudio = false;
 let unreadLines = 0;
 let lastSavedTitle = "";
 let titleHintTimer = null;
@@ -165,6 +166,7 @@ window.__onNativeAudioChunk = (b64, sysPeak, micPeak, attemptId) => {
   const bin = atob(b64);
   const bytes = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  hasSentAudio = true;
   ws.send(bytes.buffer);
 };
 
@@ -181,11 +183,18 @@ window.__onNativeAudioError = (msg, needsScreenPerm, attemptId) => {
   $("live-start").classList.remove("hidden");
   $("live-stop").classList.add("hidden");
   setModeButtonsDisabled(false);
+  const unstarted = !hasSentAudio && liveSentenceCount === 0;
   if (ws) {
     const oldWs = ws;
     ws = null;
-    try { oldWs.close(); } catch {}
+    try {
+      if (unstarted && oldWs.readyState === WebSocket.OPEN) {
+        oldWs.send(JSON.stringify({ action: "abort" }));
+      }
+      oldWs.close();
+    } catch {}
   }
+  if (unstarted) meetingId = null;
   updateLiveActionButtons();
 };
 
@@ -800,6 +809,7 @@ function resetSessionForNewStart(isFreshAfterPrev) {
   latestLiveMinutes = null;
   liveMinutesVersion = 0;
   liveSentenceCount = 0;
+  hasSentAudio = false;
   unreadLines = 0;
   updateJumpBottomBtn();
   startTime = 0;
@@ -899,8 +909,12 @@ async function start() {
       if (ws) {
         const old = ws;
         ws = null;
-        try { old.close(); } catch {}
+        try {
+          if (old.readyState === WebSocket.OPEN) old.send(JSON.stringify({ action: "abort" }));
+          old.close();
+        } catch {}
       }
+      meetingId = null;
       return;
     }
 
@@ -955,6 +969,7 @@ async function start() {
       for (let i = 0; i < pcmFloat.length; i++) {
         out[i] = Math.max(-32768, Math.min(32767, Math.round(pcmFloat[i] * 32768)));
       }
+      hasSentAudio = true;
       ws.send(out.buffer);
     };
     src.connect(proc);
