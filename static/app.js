@@ -85,12 +85,13 @@ function setRowStatus(item) {
   if (!item.el) return;
   const s = item.el.querySelector('.q-status');
   const open = item.el.querySelector('.q-open');
+  const side = item.el.querySelector('.q-side');
   const map = {
     queued: () => { s.textContent = '待开始'; s.className = 'q-status q-tag'; },
     uploading: () => { s.textContent = '上传中…'; s.className = 'q-status q-tag q-tag-busy'; },
     processing: (pct, step) => { s.textContent = (step || '处理中') + (pct != null ? ` ${pct}%` : ''); s.className = 'q-status q-tag q-tag-busy'; },
     done: () => { s.textContent = '完成，可校对'; s.className = 'q-status q-tag q-tag-ok'; },
-    error: (msg) => { s.textContent = '失败：' + (msg || ''); s.className = 'q-status q-tag q-tag-err'; },
+    error: (_pct, _step, msg) => { s.textContent = '失败：' + (msg || '上传或处理失败'); s.className = 'q-status q-tag q-tag-err'; },
   };
   (map[item.status] || map.queued)(item._pct, item._step, item._msg);
   if (item.meetingId && (item.status === 'done' || item.status === 'processing')) {
@@ -99,30 +100,78 @@ function setRowStatus(item) {
   } else {
     open.classList.add('hidden');
   }
+  if (side) {
+    side.querySelectorAll('.q-remove, .q-retry').forEach(b => b.remove());
+    if (item.status === 'queued' || item.status === 'error') {
+      if (item.status === 'error') {
+        const retryBtn = document.createElement('button');
+        retryBtn.className = 'mini q-retry';
+        retryBtn.type = 'button';
+        retryBtn.textContent = '重试';
+        retryBtn.addEventListener('click', () => {
+          item.status = 'queued';
+          item._msg = '';
+          setRowStatus(item);
+          const ti = item.el.querySelector('.q-title');
+          if (ti) ti.disabled = false;
+          updateSubmit();
+        });
+        side.appendChild(retryBtn);
+      }
+      const removeBtn = document.createElement('button');
+      removeBtn.className = 'mini q-remove';
+      removeBtn.type = 'button';
+      removeBtn.textContent = '移除';
+      removeBtn.addEventListener('click', () => {
+        queue = queue.filter(q => q !== item);
+        renderQueue();
+        updateSubmit();
+      });
+      side.appendChild(removeBtn);
+    }
+  }
   item.el.className = `queue-item q-${item.status}`;
 }
 
 function updateSubmit() {
   const anyQueued = queue.some(q => q.status === 'queued');
-  submitBtn.disabled = !anyQueued;
-  submitBtn.textContent = anyQueued ? '开始转录' : (queue.length ? '处理中…' : '开始转录');
+  const anyBusy = queue.some(q => q.status === 'uploading' || q.status === 'processing');
+  const anyError = queue.some(q => q.status === 'error');
+  if (anyQueued) {
+    submitBtn.disabled = false;
+    submitBtn.textContent = '开始转录';
+  } else if (anyBusy) {
+    submitBtn.disabled = true;
+    submitBtn.textContent = '处理中…';
+  } else if (anyError) {
+    submitBtn.disabled = false;
+    submitBtn.textContent = '重试失败项';
+  } else if (queue.length) {
+    submitBtn.disabled = true;
+    submitBtn.textContent = '已完成';
+  } else {
+    submitBtn.disabled = true;
+    submitBtn.textContent = '开始转录';
+  }
 }
 
 submitBtn.addEventListener('click', startUploadAll);
 
 async function startUploadAll() {
   errorEl.classList.add('hidden');
-  const items = queue.filter(q => q.status === 'queued');
-  // 并发上传：上传本身（流式落盘）很快；后台 pipeline 由后端按 P1 解锁的语义交错
-  // 执行（convert 可与上一条 ASR 并行，ASR 单模型排队）。
+  let items = queue.filter(q => q.status === 'queued');
+  if (!items.length) {
+    items = queue.filter(q => q.status === 'error');
+    items.forEach(it => { it.status = 'queued'; it._msg = ''; });
+  }
+  if (!items.length) return;
   for (const item of items) {
     item.status = 'uploading'; setRowStatus(item);
     item.el.querySelector('.q-title').disabled = true;
-    const removeBtn = item.el.querySelector('.q-remove');
-    if (removeBtn) removeBtn.remove();
   }
   updateSubmit();
   await Promise.all(items.map(uploadOne));
+  updateSubmit();
 }
 
 async function uploadOne(item) {
@@ -160,12 +209,14 @@ function pollTask(item) {
         clearInterval(timer);
         item.status = 'done'; item._pct = 100;
         setRowStatus(item);
+        updateSubmit();
         loadHistory();  // 完成后刷新首页历史列表
       } else if (s.status === 'error') {
         clearInterval(timer);
         item.status = 'error'; item._msg = s.error || '处理失败';
         setRowStatus(item);
         item.el.querySelector('.q-title').disabled = false;
+        updateSubmit();
       } else {
         setRowStatus(item);
       }
@@ -175,6 +226,7 @@ function pollTask(item) {
       item.status = 'error'; item._msg = '网络中断，可重试';
       setRowStatus(item);
       item.el.querySelector('.q-title').disabled = false;
+      updateSubmit();
     }
   }, 2000);
 }
@@ -185,15 +237,38 @@ function showError(msg) {
 }
 
 let allMeetings = [];
+let historyLoadedOnce = false;
+let historyLoadError = '';
 const activeTags = new Set();
 // §7: 用 common.js 的 isProcessingStatus（含 live_recording），不再各文件各写一份。
 const isFinished = s => !isProcessingStatus(s);
 
 async function loadHistory() {
-  const r = await fetch('/api/meetings');
-  allMeetings = await r.json();
-  renderTagFilter();
-  renderHistory();
+  if (!historyLoadedOnce) {
+    historyList.innerHTML = '<li class="empty">正在加载会议列表…</li>';
+  }
+  try {
+    const r = await fetch('/api/meetings');
+    const data = await r.json().catch(() => null);
+    if (!r.ok || !Array.isArray(data)) {
+      const detail = (data && data.detail) ? data.detail : `HTTP ${r.status}`;
+      throw new Error(detail);
+    }
+    allMeetings = data;
+    historyLoadedOnce = true;
+    historyLoadError = '';
+    renderTagFilter();
+    renderHistory();
+  } catch (e) {
+    historyLoadError = e.message || '网络异常';
+    if (!historyLoadedOnce || !allMeetings.length) {
+      historyList.innerHTML = `<li class="empty"><span>会议列表加载失败（${escapeHtml(historyLoadError)}）</span><button id="history-retry-btn" class="mini primary" type="button">重新加载</button></li>`;
+      const rb = document.getElementById('history-retry-btn');
+      if (rb) rb.addEventListener('click', loadHistory);
+    } else {
+      showToast('刷新会议列表失败：' + historyLoadError, 'error');
+    }
+  }
 }
 
 function allTagList() {
@@ -202,16 +277,17 @@ function allTagList() {
   return [...s].sort((a, b) => a.localeCompare(b, 'zh'));
 }
 
-function renderTagFilter() {
+function renderTagFilter(restoreTagFocus) {
   const bar = document.getElementById('tag-filter');
   const tags = allTagList();
   if (!tags.length) { bar.classList.add('hidden'); bar.innerHTML = ''; return; }
   bar.classList.remove('hidden');
   let html = '<span class="tf-label">按标签筛选</span>';
   const allActive = activeTags.size === 0;
-  html += `<button class="tag-chip${allActive ? ' active' : ''}" data-tag="">全部</button>`;
+  html += `<button class="tag-chip${allActive ? ' active' : ''}" type="button" aria-pressed="${allActive}" data-tag="">全部</button>`;
   for (const t of tags) {
-    html += `<button class="tag-chip${activeTags.has(t) ? ' active' : ''}" data-tag="${escapeHtml(t)}">${escapeHtml(t)}</button>`;
+    const on = activeTags.has(t);
+    html += `<button class="tag-chip${on ? ' active' : ''}" type="button" aria-pressed="${on}" data-tag="${escapeHtml(t)}">${escapeHtml(t)}</button>`;
   }
   bar.innerHTML = html;
   bar.querySelectorAll('.tag-chip').forEach(c => {
@@ -220,18 +296,48 @@ function renderTagFilter() {
       if (t === '') activeTags.clear();
       else if (activeTags.has(t)) activeTags.delete(t);
       else activeTags.add(t);
-      renderTagFilter();
+      renderTagFilter(t);
       renderHistory();
     });
   });
+  if (restoreTagFocus !== undefined) {
+    const target = [...bar.querySelectorAll('.tag-chip')].find(b => b.dataset.tag === restoreTagFocus);
+    if (target) target.focus();
+  }
 }
 
 let historyKeyword = '';
 const historySearchInput = document.getElementById('history-search');
+const historySearchClear = document.getElementById('history-search-clear');
+function syncSearchClearBtn() {
+  if (historySearchClear && historySearchInput) {
+    historySearchClear.classList.toggle('hidden', !historySearchInput.value);
+  }
+}
 if (historySearchInput) {
   historySearchInput.addEventListener('input', () => {
     historyKeyword = historySearchInput.value.trim().toLowerCase();
+    syncSearchClearBtn();
     renderHistory();
+  });
+  historySearchInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && historySearchInput.value) {
+      e.preventDefault();
+      e.stopPropagation();
+      historySearchInput.value = '';
+      historyKeyword = '';
+      syncSearchClearBtn();
+      renderHistory();
+    }
+  });
+}
+if (historySearchClear && historySearchInput) {
+  historySearchClear.addEventListener('click', () => {
+    historySearchInput.value = '';
+    historyKeyword = '';
+    syncSearchClearBtn();
+    renderHistory();
+    historySearchInput.focus();
   });
 }
 
@@ -265,25 +371,33 @@ function buildRow(m) {
   li.setAttribute('aria-label', `打开会议 ${m.title}`);
   const tags = m.tags || [];
   const tagsHtml = tags.map(t =>
-    `<button class="tag-chip sm" data-tag="${escapeHtml(t)}">${escapeHtml(t)}</button>`).join('');
+    `<button class="tag-chip sm" type="button" data-tag="${escapeHtml(t)}">${escapeHtml(t)}</button>`).join('');
   const sourceBadge = m.source === 'live' ? '<span class="source-badge">实时</span>' : '';
   li.innerHTML = `
     <div class="hmain">
-      <span class="title">${escapeHtml(m.title)}${sourceBadge}</span>
+      <div class="hmain-title-row">
+        <a class="title" href="/m/${encodeURIComponent(m.id)}" title="${escapeHtml(m.title)}">${escapeHtml(m.title)}</a>
+        ${sourceBadge}
+      </div>
       <div class="meta">${fmtDate(m.created_at)}<span class="sep">·</span>${fmtDuration(m.duration_ms)}<span class="sep">·</span>${m.spk_count} 人</div>
       <div class="htags ${tags.length ? '' : 'hidden'}">${tagsHtml}</div>
     </div>
     <div class="hside">
-      <span class="status-badge status-${m.status}">${statusLabel(m.status)}</span>
+      <span class="badge status-badge status-${escapeHtml(m.status)}">${escapeHtml(statusLabel(m.status))}</span>
       <div class="hactions">
-        ${isFinished(m.status) ? '<button class="mini hact" data-act="rename">改名</button>' : ''}
-        <button class="mini hact" data-act="tags">标签</button>
-        <button class="mini hact hact-del" data-act="delete">删除</button>
+        ${isFinished(m.status) ? '<button class="mini hact" type="button" data-act="rename">改名</button>' : ''}
+        <button class="mini hact" type="button" data-act="tags">标签</button>
+        <button class="mini hact hact-del" type="button" data-act="delete">删除</button>
       </div>
     </div>
   `;
-  li.addEventListener('click', () => { location.href = `/m/${m.id}`; });
+  li.addEventListener('click', (e) => {
+    if (e.target.closest('button, a')) return;
+    location.href = `/m/${m.id}`;
+  });
   li.addEventListener('keydown', e => {
+    // H03: 仅焦点落在行本身时回车进详情；行内操作按钮/标签自行处理回车
+    if (e.target !== li) return;
     if (e.key === 'Enter') { e.preventDefault(); location.href = `/m/${m.id}`; }
   });
   li.querySelectorAll('.htags .tag-chip').forEach(c => {
@@ -307,7 +421,7 @@ function buildRow(m) {
   return li;
 }
 
-// --- 通用对话框（改名 / 标签 / 删除） ---
+// --- 通用对话框（改名 / 标签 / 删除 / 回收站）：统一走 common.js 模态栈（H04/H05） ---
 const dlgModal = document.getElementById('dlg-modal');
 const dlgTitle = document.getElementById('dlg-title');
 const dlgBody = document.getElementById('dlg-body');
@@ -315,7 +429,7 @@ const dlgActions = document.getElementById('dlg-actions');
 
 let dlgDirty = false;  // 弹窗内是否改过数据：取消/关闭时不刷新列表，保存过才刷
 function closeDlg() {
-  dlgModal.classList.add('hidden');
+  closeModal(dlgModal);
   dlgBody.innerHTML = '';
   dlgActions.innerHTML = '';
   if (dlgDirty) {
@@ -325,14 +439,11 @@ function closeDlg() {
   }
 }
 dlgModal.addEventListener('click', e => { if (e.target === dlgModal) closeDlg(); });
-document.addEventListener('keydown', e => {
-  if (e.key === 'Escape' && !dlgModal.classList.contains('hidden')) closeDlg();
-});
 
 function openRename(m) {
   dlgTitle.textContent = '重命名会议';
   dlgBody.innerHTML = '<input id="dlg-input" type="text" maxlength="120">';
-  dlgActions.innerHTML = '<button id="dlg-cancel">取消</button><button id="dlg-ok" class="primary">保存</button>';
+  dlgActions.innerHTML = '<button id="dlg-cancel" type="button">取消</button><button id="dlg-ok" type="button" class="primary">保存</button>';
   const input = document.getElementById('dlg-input');
   input.value = m.title;
   const ok = async () => {
@@ -350,9 +461,8 @@ function openRename(m) {
   document.getElementById('dlg-ok').addEventListener('click', ok);
   document.getElementById('dlg-cancel').addEventListener('click', closeDlg);
   input.addEventListener('keydown', e => { if (e.key === 'Enter') ok(); });
-  dlgModal.classList.remove('hidden');
-  input.focus();
-  input.select();
+  openModal(dlgModal, { focus: '#dlg-input', onEsc: closeDlg });
+  setTimeout(() => { input.select(); }, 10);
 }
 
 function openTags(m) {
@@ -361,16 +471,16 @@ function openTags(m) {
     <div id="dlg-tags" class="dlg-tags"></div>
     <div class="dlg-add">
       <input id="dlg-input" type="text" placeholder="输入标签后回车添加" maxlength="20">
-      <button id="dlg-add-btn" class="mini">添加</button>
+      <button id="dlg-add-btn" class="mini" type="button">添加</button>
     </div>`;
-  dlgActions.innerHTML = '<button id="dlg-cancel">关闭</button>';
+  dlgActions.innerHTML = '<button id="dlg-cancel" type="button">关闭</button>';
   document.getElementById('dlg-cancel').addEventListener('click', closeDlg);
   const input = document.getElementById('dlg-input');
   const renderChips = () => {
     const box = document.getElementById('dlg-tags');
     const tags = m.tags || [];
     box.innerHTML = tags.length
-      ? tags.map(t => `<button class="tag-chip sm removable">${escapeHtml(t)}<span class="x" data-tag="${escapeHtml(t)}" role="button" aria-label="移除">×</span></button>`).join('')
+      ? tags.map(t => `<button class="tag-chip sm removable" type="button">${escapeHtml(t)}<span class="x" data-tag="${escapeHtml(t)}" role="button" aria-label="移除">×</span></button>`).join('')
       : '<span class="he-empty">暂无标签</span>';
     box.querySelectorAll('.x').forEach(x => x.addEventListener('click', async () => {
       const t = x.dataset.tag;
@@ -390,8 +500,7 @@ function openTags(m) {
   document.getElementById('dlg-add-btn').addEventListener('click', add);
   input.addEventListener('keydown', e => { if (e.key === 'Enter') add(); });
   renderChips();
-  dlgModal.classList.remove('hidden');
-  input.focus();
+  openModal(dlgModal, { focus: '#dlg-input', onEsc: closeDlg });
 }
 
 async function saveTags(m, tags) {
@@ -424,19 +533,28 @@ async function openDelete(m) {
         <span class="hint">永久删除全部文件，不可恢复。</span>
       </label>
     </div>`;
-  dlgActions.innerHTML = '<button id="dlg-cancel">取消</button><button id="dlg-del" class="primary">删除</button>';
+  dlgActions.innerHTML = '<button id="dlg-cancel" type="button">取消</button><button id="dlg-del" type="button" class="danger">删除</button>';
   document.getElementById('dlg-cancel').addEventListener('click', closeDlg);
-  document.getElementById('dlg-del').addEventListener('click', async () => {
-    const mode = document.querySelector('input[name=delmode]:checked').value;
-    const url = `/api/meetings/${m.id}` + (mode === 'keep' ? '?keep=1' : '');
-    const r = await fetch(url, { method: 'DELETE' });
-    if (r.ok) {
-      allMeetings = allMeetings.filter(x => x.id !== m.id);
-      dlgDirty = true;
-      closeDlg();
+  const delBtn = document.getElementById('dlg-del');
+  delBtn.addEventListener('click', async () => {
+    delBtn.disabled = true;
+    try {
+      const mode = document.querySelector('input[name=delmode]:checked').value;
+      const url = `/api/meetings/${m.id}` + (mode === 'keep' ? '?keep=1' : '');
+      const r = await fetch(url, { method: 'DELETE' });
+      if (r.ok) {
+        allMeetings = allMeetings.filter(x => x.id !== m.id);
+        dlgDirty = true;
+        closeDlg();
+      } else {
+        const err = await r.json().catch(() => ({}));
+        await alertDialog('删除失败：' + (err.detail || `HTTP ${r.status}`));
+      }
+    } finally {
+      delBtn.disabled = false;
     }
   });
-  dlgModal.classList.remove('hidden');
+  openModal(dlgModal, { focus: '#dlg-cancel', onEsc: closeDlg });
 }
 
 // --- 回收站 ---
@@ -445,9 +563,9 @@ document.getElementById('trash-btn').addEventListener('click', openTrash);
 async function openTrash() {
   dlgTitle.textContent = '回收站';
   dlgBody.innerHTML = '<p class="he-empty">加载中…</p>';
-  dlgActions.innerHTML = '<button id="dlg-cancel">关闭</button>';
+  dlgActions.innerHTML = '<button id="dlg-cancel" type="button">关闭</button>';
   document.getElementById('dlg-cancel').addEventListener('click', closeDlg);
-  dlgModal.classList.remove('hidden');
+  openModal(dlgModal, { focus: '#dlg-cancel', onEsc: closeDlg });
   await renderTrashList();
 }
 
@@ -497,14 +615,21 @@ async function restoreTrash(name) {
   }
 }
 
+let _trashDeleting = false;
 async function deleteTrash(name) {
-  if (!await confirmDialog('彻底删除后无法恢复，确定删除？', { okText: '彻底删除' })) return;
-  const r = await fetch(`/api/trash/${encodeURIComponent(name)}`, { method: 'DELETE' });
-  if (r.ok) {
-    await renderTrashList();
-  } else {
-    const d = await r.json().catch(() => ({}));
-    await alertDialog('删除失败：' + (d.detail || '未知错误'));
+  if (_trashDeleting) return;
+  if (!await confirmDialog('彻底删除后无法恢复，确定删除？', { okText: '彻底删除', danger: true })) return;
+  _trashDeleting = true;
+  try {
+    const r = await fetch(`/api/trash/${encodeURIComponent(name)}`, { method: 'DELETE' });
+    if (r.ok) {
+      await renderTrashList();
+    } else {
+      const d = await r.json().catch(() => ({}));
+      await alertDialog('删除失败：' + (d.detail || '未知错误'));
+    }
+  } finally {
+    _trashDeleting = false;
   }
 }
 
@@ -525,18 +650,21 @@ let browsePath = '';
 let previousDir = null;
 let dataDir = '';  // §7: 曾挂 window.__tingjiDataDir，改文件级 let
 
+function closeSettings() {
+  closeModal(settingsModal);
+}
 settingsBtn.addEventListener('click', openSettings);
-document.getElementById('settings-close-btn').addEventListener('click', () => settingsModal.classList.add('hidden'));
-settingsModal.addEventListener('click', e => { if (e.target === settingsModal) settingsModal.classList.add('hidden'); });
-document.addEventListener('keydown', e => {
-  if (e.key === 'Escape' && !settingsModal.classList.contains('hidden')) settingsModal.classList.add('hidden');
-});
+document.getElementById('settings-close-btn').addEventListener('click', closeSettings);
+const settingsCloseTop = document.getElementById('settings-close-top');
+if (settingsCloseTop) settingsCloseTop.addEventListener('click', closeSettings);
+settingsModal.addEventListener('click', e => { if (e.target === settingsModal) closeSettings(); });
 
 document.querySelectorAll('.stab').forEach(btn => {
   btn.addEventListener('click', () => {
     document.querySelectorAll('.stab').forEach(b => b.classList.remove('active'));
     document.querySelectorAll('.spanel').forEach(p => p.classList.remove('active'));
     btn.classList.add('active');
+    btn.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' });
     document.querySelector(`.spanel[data-spanel="${btn.dataset.stab}"]`).classList.add('active');
     if (btn.dataset.stab === 'dir') loadDir(dataDir || '');
     if (btn.dataset.stab === 'llm') loadLLM();
@@ -547,7 +675,7 @@ document.querySelectorAll('.stab').forEach(btn => {
 });
 
 async function openSettings() {
-  settingsModal.classList.remove('hidden');
+  openModal(settingsModal, { focus: '.stab.active', onEsc: closeSettings });
   try {
     const s = await fetch('/api/settings').then(r => r.json());
     dataDir = s.data_dir || '';

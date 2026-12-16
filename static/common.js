@@ -74,9 +74,22 @@ function statusLabel(s) {
 const PROCESSING_STATUSES = ['pending', 'converting', 'asr_running', 'live_recording', 'llm_polishing', 'llm_summarizing', 'llm_topics'];
 function isProcessingStatus(s) { return PROCESSING_STATUSES.includes(s); }
 
-// === U3/U4：统一的模态焦点管理 + 消息对话框（替代原生 alert/confirm/prompt） ===
-// 各页在底部放一个 #msg-modal（见 index.html / meeting.html）；common.js 统一管焦点。
-let _modalLastFocus = null;
+// === U3/U4：统一的模态栈焦点管理 + 惰性背景 + 消息对话框 + 剪贴板工具 ===
+// 各页在底部放一个 #msg-modal；common.js 统一管模态栈、Tab 循环、Esc 只关顶层。
+const _modalStack = [];
+
+function _setBackgroundInert(on) {
+  const roots = document.querySelectorAll('body > header, body > main, body > .home-scroll, body > .audio-bar');
+  roots.forEach(node => {
+    if (on) {
+      node.setAttribute('inert', '');
+      node.setAttribute('aria-hidden', 'true');
+    } else {
+      node.removeAttribute('inert');
+      node.removeAttribute('aria-hidden');
+    }
+  });
+}
 
 function _modalFocusables(el) {
   return Array.from(el.querySelectorAll(
@@ -85,33 +98,151 @@ function _modalFocusables(el) {
 }
 
 function openModal(el, opts) {
+  if (!el) return;
   opts = opts || {};
-  _modalLastFocus = document.activeElement;
+  const existingIdx = _modalStack.findIndex(item => item.el === el);
+  if (existingIdx >= 0) {
+    _modalStack.splice(existingIdx, 1);
+  }
+  const entry = {
+    el,
+    lastFocus: document.activeElement,
+    onEsc: typeof opts.onEsc === 'function' ? opts.onEsc : null,
+  };
+  _modalStack.push(entry);
+
+  el.setAttribute('role', 'dialog');
+  el.setAttribute('aria-modal', 'true');
   el.classList.remove('hidden');
   el.setAttribute('aria-hidden', 'false');
+  _setBackgroundInert(true);
+
+  if (el._modalTrap) el.removeEventListener('keydown', el._modalTrap);
   const trap = (e) => {
     if (e.key !== 'Tab') return;
     const f = _modalFocusables(el);
     if (!f.length) return;
     const first = f[0], last = f[f.length - 1];
-    if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
-    else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+    if (e.shiftKey && (document.activeElement === first || !el.contains(document.activeElement))) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && (document.activeElement === last || !el.contains(document.activeElement))) {
+      e.preventDefault();
+      first.focus();
+    }
   };
   el._modalTrap = trap;
   el.addEventListener('keydown', trap);
   setTimeout(() => {
     const t = opts.focus ? el.querySelector(opts.focus) : null;
-    (t || _modalFocusables(el)[0] || el).focus && (t || _modalFocusables(el)[0] || el).focus();
+    const target = t || _modalFocusables(el)[0] || el;
+    if (target && target.focus) target.focus();
   }, 0);
 }
 
 function closeModal(el) {
+  if (!el) return;
+  const idx = _modalStack.findIndex(item => item.el === el);
+  const entry = idx >= 0 ? _modalStack.splice(idx, 1)[0] : null;
   el.classList.add('hidden');
   el.setAttribute('aria-hidden', 'true');
-  if (el._modalTrap) { el.removeEventListener('keydown', el._modalTrap); el._modalTrap = null; }
-  if (_modalLastFocus && _modalLastFocus.focus) {
-    try { _modalLastFocus.focus(); } catch (e) { /* 旧焦点可能已不在 DOM */ }
+  if (el._modalTrap) {
+    el.removeEventListener('keydown', el._modalTrap);
+    el._modalTrap = null;
   }
+  if (_modalStack.length === 0) {
+    _setBackgroundInert(false);
+    const lf = entry && entry.lastFocus;
+    if (lf && lf.focus && document.contains(lf)) {
+      try { lf.focus(); } catch (e) {}
+    }
+  } else {
+    const lf = entry && entry.lastFocus;
+    const top = _modalStack[_modalStack.length - 1].el;
+    if (lf && lf.focus && top.contains(lf)) {
+      try { lf.focus(); } catch (e) {}
+    } else {
+      const f = _modalFocusables(top)[0];
+      if (f && f.focus) { try { f.focus(); } catch (e) {} }
+    }
+  }
+}
+
+let _lastOpenedPopoverTrigger = null;
+function closeAllPopovers(restoreFocus) {
+  let closedAny = false;
+  document.querySelectorAll('.chrome-popover').forEach(m => {
+    if (!m.classList.contains('hidden')) {
+      m.classList.add('hidden');
+      closedAny = true;
+    }
+  });
+  document.querySelectorAll('[data-menu-toggle]').forEach(b => b.setAttribute('aria-expanded', 'false'));
+  if (closedAny && restoreFocus && _lastOpenedPopoverTrigger && _lastOpenedPopoverTrigger.focus) {
+    try { _lastOpenedPopoverTrigger.focus(); } catch (e) {}
+  }
+  if (closedAny) _lastOpenedPopoverTrigger = null;
+  return closedAny;
+}
+
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape') return;
+  if (_modalStack.length > 0) {
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    const top = _modalStack[_modalStack.length - 1];
+    if (top.onEsc) top.onEsc();
+    else closeModal(top.el);
+    return;
+  }
+  if (closeAllPopovers(true)) {
+    e.preventDefault();
+    e.stopImmediatePropagation();
+  }
+}, true);
+
+// 统一可靠剪贴板写入 + 页面级非阻断 toast（解决菜单关闭后看不到提示与假成功）
+async function copyTextReliable(text) {
+  if (!text) return false;
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch (e) { /* fall back to execCommand */ }
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.cssText = 'position:fixed;top:-9999px;left:-9999px;opacity:0;';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    ta.remove();
+    return !!ok;
+  } catch (e) {
+    return false;
+  }
+}
+
+let _toastTimer = null;
+function showToast(message, kind) {
+  let el = document.getElementById('yaji-toast');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'yaji-toast';
+    el.className = 'yaji-toast hidden';
+    el.setAttribute('role', 'status');
+    el.setAttribute('aria-live', 'polite');
+    document.body.appendChild(el);
+  }
+  el.textContent = message;
+  el.className = 'yaji-toast' + (kind ? ` yaji-toast-${kind}` : '');
+  if (_toastTimer) clearTimeout(_toastTimer);
+  _toastTimer = setTimeout(() => {
+    el.classList.add('hidden');
+    _toastTimer = null;
+  }, 2400);
 }
 
 function _msgEl() { return document.getElementById('msg-modal'); }
@@ -127,8 +258,9 @@ function alertDialog(message, opts) {
     document.getElementById('msg-body').innerHTML = `<p>${escapeHtml(message)}</p>`;
     const actions = document.getElementById('msg-actions');
     actions.innerHTML = `<button class="primary" type="button" id="msg-ok">${escapeHtml(opts.okText || '好的')}</button>`;
-    openModal(m, { focus: '#msg-ok' });
-    const done = () => { actions.innerHTML = ''; closeModal(m); resolve(true); };
+    let settled = false;
+    const done = () => { if (settled) return; settled = true; actions.innerHTML = ''; closeModal(m); resolve(true); };
+    openModal(m, { focus: '#msg-ok', onEsc: done });
     document.getElementById('msg-ok').onclick = done;
     m.onclick = (e) => { if (e.target === m) done(); };
   });
@@ -142,10 +274,12 @@ function confirmDialog(message, opts) {
     document.getElementById('msg-title').textContent = opts.title || '请确认';
     document.getElementById('msg-body').innerHTML = `<p>${escapeHtml(message)}</p>`;
     const actions = document.getElementById('msg-actions');
-    actions.innerHTML = `<button type="button" id="msg-cancel">${escapeHtml(opts.cancelText || '取消')}</button><button class="primary" type="button" id="msg-ok">${escapeHtml(opts.okText || '确定')}</button>`;
-    openModal(m, { focus: '#msg-ok' });
+    const okCls = opts.danger ? 'danger' : 'primary';
+    actions.innerHTML = `<button type="button" id="msg-cancel">${escapeHtml(opts.cancelText || '取消')}</button><button class="${okCls}" type="button" id="msg-ok">${escapeHtml(opts.okText || '确定')}</button>`;
     let settled = false;
     const done = (val) => { if (settled) return; settled = true; actions.innerHTML = ''; closeModal(m); resolve(val); };
+    // H05: 破坏性确认默认聚焦「取消」，防回车误删；Esc 只关顶层确认并返回 false
+    openModal(m, { focus: opts.danger ? '#msg-cancel' : '#msg-ok', onEsc: () => done(false) });
     document.getElementById('msg-ok').onclick = () => done(true);
     document.getElementById('msg-cancel').onclick = () => done(false);
     m.onclick = (e) => { if (e.target === m) done(false); };
@@ -163,14 +297,14 @@ function promptDialog(message, defaultValue, opts) {
     actions.innerHTML = `<button type="button" id="msg-cancel">取消</button><button class="primary" type="button" id="msg-ok">${escapeHtml(opts.okText || '确定')}</button>`;
     const input = document.getElementById('msg-input');
     input.value = defaultValue || '';
-    openModal(m, { focus: '#msg-input' });
     let settled = false;
     const done = (val) => { if (settled) return; settled = true; actions.innerHTML = ''; closeModal(m); resolve(val); };
+    openModal(m, { focus: '#msg-input', onEsc: () => done(null) });
     document.getElementById('msg-ok').onclick = () => done(input.value);
     document.getElementById('msg-cancel').onclick = () => done(null);
+    m.onclick = (e) => { if (e.target === m) done(null); };
     input.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') { e.preventDefault(); done(input.value); }
-      else if (e.key === 'Escape') { e.preventDefault(); done(null); }
     });
   });
 }
@@ -229,28 +363,35 @@ function promptDialog(message, defaultValue, opts) {
     document.querySelectorAll('[data-win-action]').forEach(btn => {
       btn.addEventListener('click', (e) => {
         e.stopPropagation();
+        closeAllPopovers(false);
         postWin(btn.dataset.winAction);
       });
     });
 
-    // 通用 ··· 下拉菜单切换与点击外部关闭
+    // 通用 ··· 下拉菜单切换、aria-expanded 同步与点击外部关闭
     document.querySelectorAll('[data-menu-toggle]').forEach(btn => {
+      btn.setAttribute('aria-expanded', 'false');
+      if (btn.dataset.menuToggle) btn.setAttribute('aria-controls', btn.dataset.menuToggle);
       btn.addEventListener('click', (e) => {
         e.stopPropagation();
         const menu = document.getElementById(btn.dataset.menuToggle);
         if (!menu) return;
         const willOpen = menu.classList.contains('hidden');
-        document.querySelectorAll('.chrome-popover').forEach(m => m.classList.add('hidden'));
-        if (willOpen) menu.classList.remove('hidden');
+        closeAllPopovers(false);
+        if (willOpen) {
+          menu.classList.remove('hidden');
+          btn.setAttribute('aria-expanded', 'true');
+          _lastOpenedPopoverTrigger = btn;
+        }
       });
     });
     document.addEventListener('click', (e) => {
       if (e.target.closest('.chrome-pop-item') || e.target.closest('#export-btn')) {
-        document.querySelectorAll('.chrome-popover').forEach(m => m.classList.add('hidden'));
+        closeAllPopovers(false);
         return;
       }
       if (!e.target.closest('.chrome-popover') && !e.target.closest('[data-menu-toggle]')) {
-        document.querySelectorAll('.chrome-popover').forEach(m => m.classList.add('hidden'));
+        closeAllPopovers(false);
       }
     });
   });

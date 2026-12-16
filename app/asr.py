@@ -19,6 +19,7 @@ _last_used = 0.0  # epoch seconds of last ASR activity (start or finish)
 _stream_last_used = 0.0
 _busy = False     # True while a transcription is in flight
 _stream_busy = False
+_stream_busy_count = 0
 
 _LOCAL_DIR_NAMES = {
     "paraformer-zh": "paraformer-zh",
@@ -58,8 +59,24 @@ def clear_busy() -> None:
     _busy = False
 
 
+def acquire_stream_busy() -> None:
+    global _stream_busy, _stream_busy_count
+    with _lock:
+        _stream_busy_count += 1
+        _stream_busy = True
+    mark_stream_used()
+
+
+def release_stream_busy() -> None:
+    global _stream_busy, _stream_busy_count
+    with _lock:
+        _stream_busy_count = max(0, _stream_busy_count - 1)
+        _stream_busy = _stream_busy_count > 0
+    mark_stream_used()
+
+
 def is_stream_busy() -> bool:
-    return _stream_busy
+    return _stream_busy_count > 0 or _stream_busy
 
 
 def last_used_at() -> float:
@@ -127,7 +144,7 @@ def unload_model() -> bool:
     global _model, _stream_model, _punc_model
     if _model is None and _stream_model is None and _punc_model is None:
         return False
-    if _busy or _stream_busy:
+    if _busy or is_stream_busy():
         log.info("unload skipped: transcription/stream in flight")
         return False
     with _lock:
@@ -156,7 +173,7 @@ def status() -> dict:
         "last_used_at": _last_used,
         "rss_mb": _rss_mb(),
         "stream_loaded": _stream_model is not None,
-        "stream_busy": _stream_busy,
+        "stream_busy": is_stream_busy(),
         "stream_last_used_at": _stream_last_used,
     }
 

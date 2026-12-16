@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>伢记 · 小伢儿的会议助手</title>
-  <link rel="stylesheet" href="/static/style.css?v=30">
+  <link rel="stylesheet" href="/static/style.css?v=32">
 </head>
 <body>
   <header class="top-chrome">
@@ -50,7 +50,7 @@
         </div>
         <div>
           <div class="live-launch-title">开始实时记录</div>
-          <div class="live-launch-desc">挂在腾讯会议右侧实时出字幕与速记，会后自动生成 AI 纪要与待办</div>
+          <div class="live-launch-desc">实时出字幕与速记，会后自动生成 AI 纪要与待办</div>
         </div>
       </a>
 
@@ -67,7 +67,7 @@
         </div>
         <ul id="queue" class="queue-list hidden"></ul>
         <div class="form-row">
-          <span id="upload-hint" class="hint">本地 FunASR 离线识别，数据不出电脑</span>
+          <span id="upload-hint" class="hint">录音与转写本地离线（AI 纪要按配置走本地或在线模型）</span>
           <button id="submit-btn" disabled>开始转录</button>
         </div>
         <div id="error" class="error hidden"></div>
@@ -79,7 +79,10 @@
       <div class="history-head">
         <h2>历史会议</h2>
         <div class="history-tools">
-          <input id="history-search" class="history-search" type="text" placeholder="搜索会议标题…" aria-label="搜索历史会议">
+          <div class="search-input-wrap">
+            <input id="history-search" class="history-search" type="text" placeholder="搜索会议标题…" aria-label="搜索历史会议">
+            <button id="history-search-clear" class="search-clear-btn hidden" type="button" aria-label="清除搜索" title="清除搜索">×</button>
+          </div>
           <button id="trash-btn" class="mini trash-btn" type="button">回收站</button>
         </div>
       </div>
@@ -89,16 +92,20 @@
   </main>
   </div>
 
-  <div id="settings-modal" class="modal hidden">
-    <div class="modal-card">
-      <h3>设置</h3>
-      <div class="settings-tabs">
-        <button class="stab active" data-stab="templates">总结模板</button>
-        <button class="stab" data-stab="hotwords">热词</button>
-        <button class="stab" data-stab="dir">数据目录</button>
-        <button class="stab" data-stab="llm">LLM 配置</button>
-        <button class="stab" data-stab="server">服务</button>
+  <div id="settings-modal" class="modal hidden" role="dialog" aria-modal="true" aria-hidden="true">
+    <div class="modal-card settings-card">
+      <div class="modal-head">
+        <h3>设置</h3>
+        <button id="settings-close-top" class="chrome-icon-btn" type="button" aria-label="关闭设置" title="关闭">×</button>
       </div>
+      <div class="settings-tabs">
+        <button class="stab active" data-stab="templates" type="button">总结模板</button>
+        <button class="stab" data-stab="hotwords" type="button">热词</button>
+        <button class="stab" data-stab="dir" type="button">数据目录</button>
+        <button class="stab" data-stab="llm" type="button">LLM 配置</button>
+        <button class="stab" data-stab="server" type="button">服务</button>
+      </div>
+      <div class="settings-body">
 
       <div class="spanel active" data-spanel="dir">
         <p class="hint">会议录音、识别结果、整理纪要都会保存在这里。可改成你自己的目录。</p>
@@ -198,10 +205,11 @@
       <div class="modal-actions bottom">
         <button id="settings-close-btn" type="button">关闭</button>
       </div>
+      </div>
     </div>
   </div>
 
-  <div id="dlg-modal" class="modal hidden">
+  <div id="dlg-modal" class="modal hidden" role="dialog" aria-modal="true" aria-hidden="true">
     <div class="modal-card dlg-card">
       <h3 id="dlg-title"></h3>
       <div id="dlg-body"></div>
@@ -218,7 +226,7 @@
   </div>
 
   <script src="/static/access.js?v=1"></script>
-  <script src="/static/common.js?v=7"></script>
-  <script src="/static/app.js?v=25"></script>
+  <script src="/static/common.js?v=8"></script>
+  <script src="/static/app.js?v=26"></script>
 </body>
 </html>

@@ -82,6 +82,8 @@ final class NativeAudioCapturer: NSObject, SCStreamOutput, SCStreamDelegate, @un
     private let mixQueue = DispatchQueue(label: "local.tingji.mix", qos: .userInteractive)
 
     private var isRunning = false
+    private var generation: Int = 0
+    private var startTask: Task<Void, Never>?
     private var onChunk: ((Data, Float, Float) -> Void)?
     private var onError: ((String, Bool) -> Void)? // (message, needsScreenPermission)
 
@@ -92,16 +94,20 @@ final class NativeAudioCapturer: NSObject, SCStreamOutput, SCStreamDelegate, @un
         onStarted: @escaping () -> Void
     ) {
         stop()
+        generation += 1
+        let gen = generation
         self.mode = mode
         self.onChunk = onChunk
         self.onError = onError
         self.sysRing.clear()
         self.micRing.clear()
 
-        Task {
+        startTask = Task { [weak self] in
+            guard let self = self else { return }
             do {
                 if mode == .both || mode == .mic {
-                    let granted = await requestMicPermission()
+                    let granted = await self.requestMicPermission()
+                    guard !Task.isCancelled, self.generation == gen else { return }
                     guard granted else {
                         onError("未获得麦克风权限，请在「系统设置 → 隐私与安全性 → 麦克风」勾选「伢记」", false)
                         return
@@ -109,18 +115,27 @@ final class NativeAudioCapturer: NSObject, SCStreamOutput, SCStreamDelegate, @un
                 }
 
                 if mode == .both || mode == .system {
-                    try await startSystemAudioCapture()
+                    try await self.startSystemAudioCapture(expectedGen: gen)
+                    guard !Task.isCancelled, self.generation == gen else {
+                        self.stop()
+                        return
+                    }
                 }
 
                 if mode == .both || mode == .mic {
-                    try startMicCapture()
+                    try self.startMicCapture()
+                    guard !Task.isCancelled, self.generation == gen else {
+                        self.stop()
+                        return
+                    }
                 }
 
-                isRunning = true
-                startMixTimer()
+                self.isRunning = true
+                self.startMixTimer()
                 onStarted()
             } catch {
-                stop()
+                guard !Task.isCancelled, self.generation == gen else { return }
+                self.stop()
                 let msg = error.localizedDescription
                 let needPerm = (mode == .both || mode == .system) &&
                     (msg.lowercased().contains("declined") ||
@@ -138,7 +153,12 @@ final class NativeAudioCapturer: NSObject, SCStreamOutput, SCStreamDelegate, @un
     }
 
     func stop() {
+        generation += 1
+        startTask?.cancel()
+        startTask = nil
         isRunning = false
+        onChunk = nil
+        onError = nil
         mixTimer?.cancel()
         mixTimer = nil
 
@@ -178,8 +198,9 @@ final class NativeAudioCapturer: NSObject, SCStreamOutput, SCStreamDelegate, @un
 
     // MARK: - System Audio (ScreenCaptureKit)
 
-    private func startSystemAudioCapture() async throws {
+    private func startSystemAudioCapture(expectedGen: Int) async throws {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+        guard !Task.isCancelled, self.generation == expectedGen else { return }
         guard let display = content.displays.first else {
             throw NSError(domain: "TingjiAudio", code: 1, userInfo: [NSLocalizedDescriptionKey: "未检测到显示器，无法捕获系统音频"])
         }
@@ -206,6 +227,10 @@ final class NativeAudioCapturer: NSObject, SCStreamOutput, SCStreamDelegate, @un
         let stream = SCStream(filter: filter, configuration: config, delegate: self)
         try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: captureQueue)
         try await stream.startCapture()
+        if Task.isCancelled || self.generation != expectedGen {
+            try? await stream.stopCapture()
+            return
+        }
         self.scStream = stream
     }
 
@@ -343,7 +368,7 @@ final class NativeAudioCapturer: NSObject, SCStreamOutput, SCStreamDelegate, @un
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
-        if isRunning {
+        if isRunning && self.scStream === stream {
             onError?("系统音频捕获中断：\(error.localizedDescription)", false)
         }
     }

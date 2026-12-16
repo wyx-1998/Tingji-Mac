@@ -7,6 +7,9 @@ from typing import Optional
 from app import asr, audio, llm, storage
 
 _tasks: dict[str, dict] = {}
+# 每场会议当前主整理/管线任务归属，防止重复并发任务互相覆盖终态（P0-08）
+_active_meeting_tasks: dict[str, str] = {}
+_parallel_topic_tasks: set[str] = set()
 # P1: 这把锁只护 ASR 模型单例（asr.transcribe 不能并发，会破坏模型内部 cache/state）。
 # convert(ffmpeg)/polish/summarize(LLM) 都不需要它——放开后多文件批处理时，文件 N
 # 的 convert 可与文件 N-1 的 ASR 并行，吞吐显著提升。锁只在 _run_asr 内部获取。
@@ -95,6 +98,34 @@ def latest_task_id(meeting_id: str) -> Optional[str]:
     return None
 
 
+def get_active_task(meeting_id: str, statuses: Optional[set[str]] = None) -> Optional[dict]:
+    """Return the latest in-flight task for a meeting if one is still running."""
+    for st in reversed(list(_tasks.values())):
+        if st["meeting_id"] != meeting_id:
+            continue
+        cur = st.get("status")
+        if statuses is not None:
+            if cur in statuses:
+                return st
+        elif cur not in _TERMINAL_STATUSES:
+            return st
+    return None
+
+
+def claim_meeting_task(meeting_id: str, task_id: str) -> None:
+    _active_meeting_tasks[meeting_id] = task_id
+
+
+def release_meeting_task(meeting_id: str, task_id: str) -> None:
+    if _active_meeting_tasks.get(meeting_id) == task_id:
+        _active_meeting_tasks.pop(meeting_id, None)
+
+
+def is_current_meeting_task(meeting_id: str, task_id: str) -> bool:
+    owner = _active_meeting_tasks.get(meeting_id)
+    return owner is None or owner == task_id
+
+
 def get_progress(task_id: str) -> Optional[dict]:
     state = _tasks.get(task_id)
     if state is None:
@@ -170,12 +201,7 @@ def _fmt_dur(sec: float) -> str:
 
 
 def _record_timing(meeting_id: str, stage: str, elapsed: float) -> None:
-    data = storage.get_meeting(meeting_id)
-    if not data:
-        return
-    timings = (data.get("meta") or {}).get("timings") or {}
-    timings[stage] = round(elapsed, 1)
-    storage.update_meta(meeting_id, timings=timings)
+    storage.merge_meta_dict(meeting_id, "timings", {stage: round(elapsed, 1)})
 
 
 def _log_stage_summary(meeting_id: str, title: str, *stages) -> None:
@@ -330,8 +356,8 @@ async def _run_topics(task_id, meeting_id, cfg, force: bool = False) -> None:
         append_log(meeting_id, "info", "议题时间轴已有手动修改，跳过自动生成（如需覆盖请在详情页点「重新生成」）")
         return
     cur_status = (data.get("meta") or {}).get("status")
-    in_parallel = cur_status in ("llm_polishing", "llm_summarizing")
-    if not in_parallel:
+    parallel_mode = (task_id in _parallel_topic_tasks) or cur_status in ("llm_polishing", "llm_summarizing")
+    if not parallel_mode:
         storage.update_meta(meeting_id, status="llm_topics")
         update(task_id, status="llm_topics", step="生成议题时间轴", progress=SUMMARY_END)
     loop = asyncio.get_running_loop()
@@ -339,27 +365,38 @@ async def _run_topics(task_id, meeting_id, cfg, force: bool = False) -> None:
     segs = await loop.run_in_executor(None, llm.segment_topics, sentences, cfg.llm, _log_cb(meeting_id))
     _record_timing(meeting_id, "topics", time.time() - t0)
     if segs:
+        # 落盘前再查一次 manual，防止并行期间用户刚手动编辑保存被覆盖（P0-09）
+        latest_existing = storage.load_topics(meeting_id)
+        if latest_existing and latest_existing.get("manual") and not force:
+            append_log(meeting_id, "info", "议题时间轴在生成期间被手动修改，保留用户手动版本")
+            if not parallel_mode:
+                update(task_id, progress=TOPICS_END)
+            return
         storage.save_topics(meeting_id, {
             "segments": segs, "manual": False,
             "generated_at": datetime.now().isoformat(timespec="seconds"),
         })
         append_log(meeting_id, "info", f"议题时间轴生成完成：共 {len(segs)} 段议题")
-        if not in_parallel:
+        if not parallel_mode:
             update(task_id, progress=TOPICS_END)
     else:
         append_log(meeting_id, "warn", "议题时间轴生成失败（模型未返回有效分段），可在详情页重试或手动编辑")
-        if not in_parallel:
+        if not parallel_mode:
             update(task_id, progress=TOPICS_END)
 
 
 async def retry_llm(meeting_id: str, cfg, task_id: Optional[str] = None) -> str:
     if task_id is None:
         task_id = register_task(meeting_id)["task_id"]
+    claim_meeting_task(meeting_id, task_id)
+    _parallel_topic_tasks.add(task_id)
     # P1: polish+summarize 走外部 LLM（无模型单例互斥），不需要 _asr_lock；多会议可并发整理。
     # 提速：topics 仅依赖 raw.json，与 polish→summarize 并行执行，隐藏议题分段耗时。
     try:
         async def _polish_then_summarize():
             await _run_polish(task_id, meeting_id, cfg)
+            if not is_current_meeting_task(meeting_id, task_id):
+                return
             await _run_summarize(task_id, meeting_id, cfg)
 
         async def _safe_topics():
@@ -370,30 +407,40 @@ async def retry_llm(meeting_id: str, cfg, task_id: Optional[str] = None) -> str:
                 append_log(meeting_id, "warn", f"议题时间轴生成出错（不影响纪要）：{e}")
 
         await asyncio.gather(_polish_then_summarize(), _safe_topics())
+        if not is_current_meeting_task(meeting_id, task_id):
+            update(task_id, status="done", progress=100, step="已被更新任务替代")
+            return task_id
         storage.update_meta(meeting_id, status="done", error=None, live_minutes_draft=False)
         update(task_id, status="done", progress=100, step="完成")
         _log_stage_summary(meeting_id, "整理完成",
                            ("convert", "转换"), ("asr", "识别"), ("polish", "整理"), ("summarize", "总结"))
     except Exception as e:
-        storage.update_meta(meeting_id, status="error", error=str(e))
+        if is_current_meeting_task(meeting_id, task_id):
+            storage.update_meta(meeting_id, status="error", error=str(e))
         update(task_id, status="error", error=str(e))
+    finally:
+        _parallel_topic_tasks.discard(task_id)
+        release_meeting_task(meeting_id, task_id)
     return task_id
 
 
 async def generate_topics(meeting_id: str, cfg, task_id: Optional[str] = None, force: bool = False) -> str:
     """单独触发议题生成（详情页「生成议题时间轴 / 重新生成」）。
-    不改变会议本身的终态：跑完恢复原 status，失败只标记 task。"""
+    不改变会议本身的终态与错误信息：跑完恢复原 status/error，失败只标记 task。"""
     if task_id is None:
         task_id = register_task(meeting_id)["task_id"]
     data = storage.get_meeting(meeting_id)
-    prev_status = (data.get("meta") or {}).get("status") if data else None
-    restore = prev_status if prev_status in ("done", "asr_done") else "done"
+    prev_meta = (data.get("meta") or {}) if data else {}
+    prev_status = prev_meta.get("status")
+    prev_error = prev_meta.get("error")
+    restore = prev_status if prev_status in ("done", "asr_done", "error") else "done"
+    restore_error = prev_error if restore == "error" else None
     try:
         await _run_topics(task_id, meeting_id, cfg, force=force)
-        storage.update_meta(meeting_id, status=restore, error=None)
+        storage.update_meta(meeting_id, status=restore, error=restore_error)
         update(task_id, status="done", progress=100, step="完成")
     except Exception as e:
-        storage.update_meta(meeting_id, status=restore, error=None)
+        storage.update_meta(meeting_id, status=restore, error=restore_error)
         update(task_id, status="error", error=str(e))
     return task_id
 
@@ -474,10 +521,15 @@ async def _refine_live(meeting_id: str, fname: str, duration_ms: int, cfg,
                   _REFINE_TIMEOUT_CAP)
     t0 = time.time()
     try:
-        raw = await asyncio.wait_for(
-            loop.run_in_executor(None, asr.transcribe, wav_path, cfg.asr, _log_cb(meeting_id)),
-            timeout=timeout,
-        )
+        if asr.is_busy():
+            update(task_id, step="排队等待二次识别")
+            append_log(meeting_id, "info", "前面有任务正在识别，二次识别排队中…")
+        async with _asr_lock:
+            update(task_id, step="实时二次识别")
+            raw = await asyncio.wait_for(
+                loop.run_in_executor(None, asr.transcribe, wav_path, cfg.asr, _log_cb(meeting_id)),
+                timeout=timeout,
+            )
     except asyncio.TimeoutError:
         asr.clear_busy()  # worker thread never comes back; reset the phantom flag
         append_log(meeting_id, "error",
@@ -490,15 +542,38 @@ async def _refine_live(meeting_id: str, fname: str, duration_ms: int, cfg,
         update(task_id, status="error", error=str(e), step="二次识别失败")
         storage.update_meta(meeting_id, status="asr_done")
         return
-    storage.save_raw(meeting_id, raw)
-    storage.update_meta(meeting_id, status="asr_done",
-                        spk_count=raw.get("spk_count", 0), live_refined=True)
-    _record_timing(meeting_id, "live_asr", time.time() - t0)
-    append_log(meeting_id, "info",
-               f"二次识别完成：{len(raw.get('sentences', []))} 句，{raw.get('spk_count', 0)} 位说话人"
-               f"（耗时 {time.time() - t0:.0f}s）")
+
+    try:
+        existing_data = storage.get_meeting(meeting_id)
+        if existing_data is None:
+            update(task_id, status="done", progress=100, step="会议已删除")
+            return
+        existing_sents = (existing_data.get("raw") or {}).get("sentences") or []
+        refined_sents = (raw or {}).get("sentences") or []
+        if refined_sents or not existing_sents:
+            storage.save_raw(meeting_id, raw)
+            effective_sents = refined_sents
+            spk_count = raw.get("spk_count", 0)
+            append_log(meeting_id, "info",
+                       f"二次识别完成：{len(refined_sents)} 句，{spk_count} 位说话人"
+                       f"（耗时 {time.time() - t0:.0f}s）")
+        else:
+            # 离线二次识别意外返回空句，而实时流式已有内容：绝不用空结果覆盖兜底转写（P0-10）
+            effective_sents = existing_sents
+            spk_count = (existing_data.get("meta") or {}).get("spk_count", 0)
+            append_log(meeting_id, "warn",
+                       f"二次识别未检出语音，已保留实时识别兜底稿（{len(existing_sents)} 句）")
+        storage.update_meta(meeting_id, status="asr_done",
+                            spk_count=spk_count, live_refined=True)
+        _record_timing(meeting_id, "live_asr", time.time() - t0)
+    except Exception as e:
+        append_log(meeting_id, "warn", f"二次识别结果保存失败：{e}，已保留实时识别结果")
+        update(task_id, status="error", error=str(e), step="保存失败")
+        storage.update_meta(meeting_id, status="asr_done")
+        return
+
     # 会后无缝衔接：有有效发言且配置了 LLM 时，自动衔接生成终版纪要与议题时间轴
-    if getattr(cfg, "llm", None) is not None and raw.get("sentences"):
+    if getattr(cfg, "llm", None) is not None and effective_sents:
         append_log(meeting_id, "info", "自动衔接生成终版会议纪要与议题时间轴…")
         await retry_llm(meeting_id, cfg, task_id=task_id)
     else:
@@ -519,4 +594,7 @@ async def recover_live(meeting_id: str, cfg, task_id: Optional[str] = None) -> s
     data = storage.get_meeting(meeting_id)
     if data and (data.get("meta") or {}).get("status") == "asr_done":
         storage.update_meta(meeting_id, live_refined=True, error=None)
+        if getattr(cfg, "llm", None) is not None and ((data.get("raw") or {}).get("sentences") or []):
+            append_log(meeting_id, "info", "恢复识别完成，自动衔接生成终版会议纪要…")
+            await retry_llm(meeting_id, cfg, task_id=task_id)
     return task_id

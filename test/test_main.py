@@ -1001,12 +1001,21 @@ def _wait_for(cond, timeout=3.0):
     raise AssertionError("condition not met in time")
 
 
+def _recv_until_ready(ws):
+    """Consume startup status/ready frames emitted by /ws/realtime on fresh start."""
+    first = ws.receive_json()
+    assert first["type"] == "status"
+    second = ws.receive_json()
+    assert second["type"] == "ready"
+
+
 def test_realtime_disconnect_parks_and_reconnect_resumes(client, monkeypatch):
     """断线不立刻收尾：引擎暂存宽限期，重连复用同一引擎无缝续录。"""
     created, finalized = _ws_fakes(monkeypatch)
     mid = storage.create_live_meeting("ws-resume")
 
     with client.websocket_connect(f"/ws/realtime/{mid}") as ws1:
+        _recv_until_ready(ws1)
         ws1.send_bytes(b"\x00" * 3200)
         assert ws1.receive_json()["type"] == "sentence"
     # 客户端断开 → 服务端应暂存会话进入宽限期，而不是立刻 finalize
@@ -1040,6 +1049,7 @@ def test_realtime_grace_expiry_finalizes(client, monkeypatch):
     mid = storage.create_live_meeting("ws-expiry")
 
     with client.websocket_connect(f"/ws/realtime/{mid}") as ws1:
+        _recv_until_ready(ws1)
         ws1.send_bytes(b"\x00" * 3200)
         assert ws1.receive_json()["type"] == "sentence"
     _wait_for(lambda: finalized != [])
@@ -1062,6 +1072,7 @@ def test_realtime_second_active_connection_rejected(client, monkeypatch):
     created, _ = _ws_fakes(monkeypatch)
     mid = storage.create_live_meeting("ws-double")
     with client.websocket_connect(f"/ws/realtime/{mid}") as ws1:
+        _recv_until_ready(ws1)
         ws1.send_bytes(b"\x00" * 3200)
         assert ws1.receive_json()["type"] == "sentence"
         with client.websocket_connect(f"/ws/realtime/{mid}") as ws2:
@@ -1103,3 +1114,112 @@ def test_realtime_reconnect_waits_for_disconnect_detection(client, monkeypatch):
             sess["grace_task"].cancel()
         except Exception:
             pass
+
+
+def test_p0_01_late_reconnect_during_finalize_never_overwrites_wav(client, monkeypatch):
+    """P0-01: 连接 B 等待旧连接 A 收尾后，必须在锁内重读 meta.status 并返回 final，绝不能覆写 WAV。"""
+    created, _ = _ws_fakes(monkeypatch)
+    mid = storage.create_live_meeting("ws-wav-safe")
+    pcm = b"\x01\x02" * 16000
+    storage.save_live_audio(mid, pcm, 16000)
+    wav_path = storage.meeting_dir(mid) / "audio_live.wav"
+    orig_size = wav_path.stat().st_size
+
+    # 模拟连接 A 正在收尾（仍在 _live_sessions 中，grace_task=None，meta 刚更新为 asr_done 前后）
+    sess_a = {"engine": _FakeEngine(), "task_id": "t1", "seen": 0,
+              "last_feed_at": time.time(), "grace_task": None, "closed": True}
+    main._live_sessions[mid] = sess_a
+
+    import threading
+
+    def finish_a():
+        time.sleep(0.15)
+        storage.update_meta(mid, status="asr_done")
+        main._live_sessions.pop(mid, None)
+
+    threading.Thread(target=finish_a, daemon=True).start()
+    with client.websocket_connect(f"/ws/realtime/{mid}") as ws_b:
+        d = ws_b.receive_json()
+        assert d["type"] == "final"
+    assert len(created) == 0, "收尾后迟到连接绝不能创建新引擎"
+    assert wav_path.stat().st_size == orig_size
+
+
+def test_p0_01_create_live_meeting_same_second_unique_and_wav_empty_guard(client):
+    """P0-01: 同秒同名新建不碰撞；空 PCM 不覆盖已有非空 audio_live.wav。"""
+    mid1 = storage.create_live_meeting("重复会议")
+    mid2 = storage.create_live_meeting("重复会议")
+    assert mid1 != mid2
+    storage.save_live_audio(mid1, b"\x01\x02" * 4000, 16000)
+    wav_path = storage.meeting_dir(mid1) / "audio_live.wav"
+    size_before = wav_path.stat().st_size
+    storage.save_live_audio(mid1, b"", 16000)
+    assert wav_path.stat().st_size == size_before
+
+
+def test_p0_02_engine_start_failure_cleans_session_and_marks_error(client, monkeypatch):
+    """P0-02: engine.start() 抛错时必须释放会话、标 error、通知客户端并关闭引擎。"""
+    main._live_sessions.clear()
+    mid = storage.create_live_meeting("ws-start-fail")
+
+    class _BoomEngine(_FakeEngine):
+        async def start(self, hotwords, language):
+            raise RuntimeError("model missing")
+
+    eng = _BoomEngine()
+    monkeypatch.setattr(main.stream, "make_engine", lambda cfg: eng)
+    with client.websocket_connect(f"/ws/realtime/{mid}") as ws:
+        assert ws.receive_json()["type"] == "status"
+        err = ws.receive_json()
+        assert err["type"] == "error"
+        assert "model missing" in err["message"]
+    assert mid not in main._live_sessions
+    assert eng.closed is True
+    assert storage.get_meeting(mid)["meta"]["status"] == "error"
+
+
+def test_p0_03_delete_blocked_during_active_live_session(client):
+    """P0-03: 正在实时记录的会议不允许直接删除，返回 409。"""
+    mid = storage.create_live_meeting("ws-no-delete")
+    main._live_sessions[mid] = {"engine": _FakeEngine(), "closed": False}
+    try:
+        r = client.delete(f"/api/meetings/{mid}")
+        assert r.status_code == 409
+    finally:
+        main._live_sessions.pop(mid, None)
+
+
+def test_p0_08_duplicate_retry_llm_reuses_active_task(client, monkeypatch):
+    """P0-08: 同一会议已有整理任务在跑时，重复触发 retry-llm 复用原 task_id。"""
+    mid = _upload(client)
+    started = []
+
+    async def noop_retry(meeting_id, cfg, task_id=None):
+        started.append(task_id)
+
+    monkeypatch.setattr(main.tasks, "retry_llm", noop_retry)
+    # 先注册一个运行中的 llm_polishing 任务
+    active = main.tasks.register_task(mid)
+    main.tasks.update(active["task_id"], status="llm_polishing")
+    r = client.post(f"/api/meetings/{mid}/retry-llm")
+    assert r.status_code == 200
+    assert r.json()["task_id"] == active["task_id"]
+    assert r.json().get("reused") is True
+    assert started == []
+
+
+def test_p0_11_edit_summary_accepts_key_points_only(client):
+    """P0-11: 仅填写 key_points 的结构化总结必须被 PUT /summary 接受。"""
+    mid = _upload(client)
+    r = client.put(f"/api/meetings/{mid}/summary", json={
+        "summary_json": {
+            "summary": "",
+            "key_points": [{"text": "核心结论一"}],
+            "decisions": [],
+            "action_items": [],
+            "open_questions": [],
+        }
+    })
+    assert r.status_code == 200
+    saved = storage.get_meeting(mid)["summary_json"]
+    assert saved["key_points"] == [{"text": "核心结论一"}]

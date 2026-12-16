@@ -4,14 +4,14 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title id="m-page-title">会议 · 伢记</title>
-  <link rel="stylesheet" href="/static/style.css?v=30">
-  <link rel="stylesheet" href="/static/meeting.css?v=30">
+  <link rel="stylesheet" href="/static/style.css?v=32">
+  <link rel="stylesheet" href="/static/meeting.css?v=31">
 </head>
 <body>
   <header class="top-chrome">
     <div class="chrome-left">
       <span class="chrome-vsep" aria-hidden="true"></span>
-      <a href="/" class="chrome-icon-btn" title="返回会议列表" aria-label="返回会议列表">
+      <a id="meeting-back-link" href="/" class="chrome-icon-btn" title="返回会议列表" aria-label="返回会议列表">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <polyline points="15 18 9 12 15 6"/>
         </svg>
@@ -30,6 +30,7 @@
         <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/></svg>
       </button>
       <div id="meeting-more-menu" class="chrome-popover hidden">
+        <button id="copy-minutes-with-notes-btn" class="chrome-pop-item" type="button" disabled>复制纪要（含个人笔记）</button>
         <button id="retry-btn" class="chrome-pop-item hidden" type="button">开始整理</button>
         <button id="resume-btn" class="chrome-pop-item hidden" type="button">恢复任务</button>
         <div class="chrome-pop-sep"></div>
@@ -54,9 +55,11 @@
   <main class="meeting-main">
     <div class="meeting-meta">
       <div class="meeting-doc-title-row">
-        <h1 id="m-title" class="meeting-doc-h1">会议</h1>
-        <button id="copy-minutes-btn" class="copy-minutes-btn" type="button" title="一键复制结构化纪要发群">复制纪要</button>
+        <h1 id="m-title" class="meeting-doc-h1">加载中…</h1>
+        <button id="m-title-expand" class="title-expand-btn hidden" type="button" aria-expanded="false" aria-label="查看完整标题" title="查看完整标题">…</button>
+        <button id="copy-minutes-btn" class="copy-minutes-btn" type="button" disabled title="一键复制结构化纪要（不含个人笔记）">复制纪要</button>
       </div>
+      <div id="m-title-full" class="title-full-popover hidden"></div>
       <div class="meta-row">
         <span id="m-meta"></span>
         <div class="speaker-tools">
@@ -92,10 +95,10 @@
 
     <div class="meeting-sticky">
       <div class="tabs" role="tablist">
-        <button class="tab-btn active" data-tab="summary" role="tab">AI 纪要</button>
-        <button class="tab-btn" data-tab="processed" role="tab">整理版</button>
-        <button class="tab-btn" data-tab="raw" role="tab">原文逐字稿</button>
-        <button class="tab-btn" data-tab="compare" role="tab">对照</button>
+        <button class="tab-btn active" data-tab="summary" role="tab" aria-selected="true" aria-controls="tab-summary">AI 纪要</button>
+        <button class="tab-btn" data-tab="processed" role="tab" aria-selected="false" aria-controls="tab-processed">整理版</button>
+        <button class="tab-btn" data-tab="raw" role="tab" aria-selected="false" aria-controls="tab-raw">原文逐字稿</button>
+        <button class="tab-btn" data-tab="compare" role="tab" aria-selected="false" aria-controls="tab-compare">对照</button>
       </div>
       <div class="search-bar">
         <span class="search-icon" aria-hidden="true">
@@ -123,8 +126,11 @@
           <div id="notes-list" class="notes-list hidden"></div>
         </div>
         <div id="live-draft-banner" class="live-draft-banner hidden">
-          <span class="live-draft-dot" aria-hidden="true"></span>
-          <span id="live-draft-text">当前展示会中实时纪要（初版），后台正在自动精转并生成终版纪要…</span>
+          <div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1">
+            <span class="live-draft-dot" aria-hidden="true"></span>
+            <span id="live-draft-text">当前展示会中实时纪要（初版），后台正在自动精转并生成终版纪要…</span>
+          </div>
+          <button id="live-draft-refresh" class="mini primary hidden" type="button">刷新终版</button>
         </div>
         <div id="sum-tools" class="md-tools hidden"><button id="sum-edit-btn" class="mini" type="button">编辑纪要</button></div>
         <div id="summary-md" class="rendered-md"></div>
@@ -158,7 +164,7 @@
     </article>
   </main>
 
-  <div id="edit-modal" class="modal hidden">
+  <div id="edit-modal" class="modal hidden" role="dialog" aria-modal="true" aria-hidden="true">
     <div class="modal-card">
       <h3>编辑句子</h3>
       <p class="hint">双击句子打开此框。保存后原文/导出/对照都会用新文本。</p>
@@ -178,7 +184,7 @@
     </div>
   </div>
 
-  <div id="log-modal" class="modal hidden">
+  <div id="log-modal" class="modal hidden" role="dialog" aria-modal="true" aria-hidden="true">
     <div class="modal-card modal-card-wide">
       <h3>处理日志</h3>
       <div class="log-progress">
@@ -256,6 +262,7 @@
 
   <div class="audio-bar">
     <audio id="audio-player" controls preload="metadata"></audio>
+    <div id="audio-unavailable" class="audio-unavailable hidden">暂无可回放音频（仍可点击原句定位与双击纠偏）</div>
     <div class="play-opts">
       <label>倍速
         <select id="playback-rate" aria-label="播放倍速">
@@ -274,7 +281,7 @@
 
   <script src="/static/access.js?v=1"></script>
   <script src="/static/marked.min.js?v=1"></script>
-  <script src="/static/common.js?v=7"></script>
-  <script src="/static/meeting.js?v=39"></script>
+  <script src="/static/common.js?v=8"></script>
+  <script src="/static/meeting.js?v=40"></script>
 </body>
 </html>

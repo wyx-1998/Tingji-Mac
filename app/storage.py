@@ -1,11 +1,42 @@
 import json
+import logging
 import re
 import shutil
+import threading
+import uuid
 import wave
 from datetime import datetime
 from pathlib import Path
 
+log = logging.getLogger(__name__)
+
 DATA_DIR = Path("data")
+
+_meta_locks_guard = threading.Lock()
+_meta_locks: dict[str, threading.RLock] = {}
+
+
+def _meta_lock(meeting_id: str) -> threading.RLock:
+    with _meta_locks_guard:
+        lk = _meta_locks.get(meeting_id)
+        if lk is None:
+            lk = threading.RLock()
+            _meta_locks[meeting_id] = lk
+        return lk
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Atomic text write with unique temp name to avoid cross-thread tmp clobber."""
+    tmp = path.parent / f".{path.name}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        tmp.replace(path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise
 
 # Meeting ids are system-generated as {YYYYMMDD}-{HHMMSS}-{slug}; anything else
 # (notably ".", "..", "/") must never reach the filesystem layer.
@@ -35,11 +66,9 @@ def _slugify(title: str) -> str:
 
 
 def _write_meta(mdir: Path, meta: dict) -> None:
-    """Atomic write (tmp + rename) so a crash mid-write can't leave a
-    half-written meta.json that would break the whole meeting list."""
-    tmp = mdir / "meta.json.tmp"
-    tmp.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(mdir / "meta.json")
+    """Atomic write (unique tmp + rename) so a crash or concurrent write can't
+    leave a half-written meta.json that would break the whole meeting list."""
+    _atomic_write_text(mdir / "meta.json", json.dumps(meta, ensure_ascii=False, indent=2))
 
 
 def _read_meta(mdir: Path) -> dict | None:
@@ -67,11 +96,28 @@ def _read_text(p: Path):
     return p.read_text(encoding="utf-8")
 
 
-def create_meeting(title: str, audio_path: str, ext: str) -> str:
+def _alloc_meeting_dir(title: str) -> tuple[str, Path]:
+    """Allocate a unique meeting directory even when two meetings share the
+    same second and title."""
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
     ts = datetime.now().strftime("%Y%m%d-%H%M%S")
-    meeting_id = f"{ts}-{_slugify(title)}"
-    mdir = DATA_DIR / meeting_id
+    base = f"{ts}-{_slugify(title)}"
+    candidate = base
+    for _ in range(16):
+        mdir = DATA_DIR / candidate
+        try:
+            mdir.mkdir(parents=False, exist_ok=False)
+            return candidate, mdir
+        except FileExistsError:
+            candidate = f"{base}-{uuid.uuid4().hex[:4]}"
+    candidate = f"{base}-{uuid.uuid4().hex[:8]}"
+    mdir = DATA_DIR / candidate
     mdir.mkdir(parents=True, exist_ok=True)
+    return candidate, mdir
+
+
+def create_meeting(title: str, audio_path: str, ext: str) -> str:
+    meeting_id, mdir = _alloc_meeting_dir(title)
     dst = mdir / f"audio.{ext}"
     shutil.copyfile(audio_path, dst)
     meta = {
@@ -94,10 +140,7 @@ def create_meeting(title: str, audio_path: str, ext: str) -> str:
 
 def create_live_meeting(title: str) -> str:
     """Create a meeting with no input audio for live streaming."""
-    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
-    meeting_id = f"{ts}-{_slugify(title)}"
-    mdir = DATA_DIR / meeting_id
-    mdir.mkdir(parents=True, exist_ok=True)
+    meeting_id, mdir = _alloc_meeting_dir(title)
     meta = {
         "id": meeting_id,
         "title": title,
@@ -116,16 +159,35 @@ def create_live_meeting(title: str) -> str:
     return meeting_id
 
 
-def save_live_audio(meeting_id: str, pcm: bytes, sample_rate: int = 16000) -> str:
-    """Write PCM int16 mono to a wav file directly (no shutil.copy to avoid 9p/drvfs EPERM)."""
+def save_live_audio(meeting_id: str, pcm: bytes, sample_rate: int = 16000, *,
+                    allow_empty_overwrite: bool = False) -> str:
+    """Atomically write PCM int16 mono to a wav file, protecting existing non-empty
+    audio from being wiped by an empty late-reconnect finalize."""
     mdir = DATA_DIR / meeting_id
     fname = "audio_live.wav"
     path = mdir / fname
-    with wave.open(str(path), "wb") as w:
-        w.setnchannels(1)
-        w.setsampwidth(2)
-        w.setframerate(sample_rate)
-        w.writeframes(pcm)
+    if not pcm and not allow_empty_overwrite and path.exists():
+        try:
+            if path.stat().st_size > 44:
+                log.warning("skipping empty live audio overwrite for %s (existing size=%d)",
+                            meeting_id, path.stat().st_size)
+                return fname
+        except OSError:
+            pass
+    tmp = mdir / f".{fname}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        with wave.open(str(tmp), "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(sample_rate)
+            w.writeframes(pcm)
+        tmp.replace(path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise
     return fname
 
 
@@ -160,17 +222,18 @@ def get_meeting(meeting_id: str) -> dict | None:
 
 
 def save_raw(meeting_id: str, raw: dict) -> None:
-    (DATA_DIR / meeting_id / "raw.json").write_text(
-        json.dumps(raw, ensure_ascii=False, indent=2), encoding="utf-8"
+    _atomic_write_text(
+        DATA_DIR / meeting_id / "raw.json",
+        json.dumps(raw, ensure_ascii=False, indent=2),
     )
 
 
 def save_processed(meeting_id: str, md: str) -> None:
-    (DATA_DIR / meeting_id / "processed.md").write_text(md, encoding="utf-8")
+    _atomic_write_text(DATA_DIR / meeting_id / "processed.md", md)
 
 
 def save_summary(meeting_id: str, md: str) -> None:
-    (DATA_DIR / meeting_id / "summary.md").write_text(md, encoding="utf-8")
+    _atomic_write_text(DATA_DIR / meeting_id / "summary.md", md)
 
 
 def save_summary_json(meeting_id: str, data) -> None:
@@ -179,7 +242,7 @@ def save_summary_json(meeting_id: str, data) -> None:
         if f.exists():
             f.unlink()
         return
-    f.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    _atomic_write_text(f, json.dumps(data, ensure_ascii=False, indent=2))
 
 
 # --- v0.7 个人笔记层（3.2）: notes.json，独立于纪要本体，重新整理不覆盖 ---
@@ -192,11 +255,10 @@ def load_notes(meeting_id: str) -> list:
 
 
 def save_notes(meeting_id: str, notes: list) -> None:
-    mdir = DATA_DIR / meeting_id
-    # 与 meta.json 同款原子写：崩溃在半路也不会留下损坏的 notes.json
-    tmp = mdir / "notes.json.tmp"
-    tmp.write_text(json.dumps(notes, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(mdir / "notes.json")
+    _atomic_write_text(
+        DATA_DIR / meeting_id / "notes.json",
+        json.dumps(notes, ensure_ascii=False, indent=2),
+    )
 
 
 # --- v0.7 议题时间轴（3.3）: topics.json，{"segments": [...], "manual": bool} ---
@@ -211,10 +273,10 @@ def load_topics(meeting_id: str) -> dict | None:
 
 
 def save_topics(meeting_id: str, data: dict) -> None:
-    mdir = DATA_DIR / meeting_id
-    tmp = mdir / "topics.json.tmp"
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(mdir / "topics.json")
+    _atomic_write_text(
+        DATA_DIR / meeting_id / "topics.json",
+        json.dumps(data, ensure_ascii=False, indent=2),
+    )
 
 
 def append_log_line(meeting_id: str, entry: dict) -> None:
@@ -250,12 +312,26 @@ def save_templates(templates: list) -> None:
 
 
 def update_meta(meeting_id: str, **fields) -> None:
-    mdir = DATA_DIR / meeting_id
-    meta = _read_meta(mdir)
-    if meta is None:
-        return
-    meta.update(fields)
-    _write_meta(mdir, meta)
+    with _meta_lock(meeting_id):
+        mdir = DATA_DIR / meeting_id
+        meta = _read_meta(mdir)
+        if meta is None:
+            return
+        meta.update(fields)
+        _write_meta(mdir, meta)
+
+
+def merge_meta_dict(meeting_id: str, key: str, updates: dict) -> None:
+    """Atomically merge keys into a dict field inside meta.json (e.g. timings)."""
+    with _meta_lock(meeting_id):
+        mdir = DATA_DIR / meeting_id
+        meta = _read_meta(mdir)
+        if meta is None:
+            return
+        cur = dict(meta.get(key) or {})
+        cur.update(updates)
+        meta[key] = cur
+        _write_meta(mdir, meta)
 
 
 def delete_meeting(meeting_id: str) -> None:

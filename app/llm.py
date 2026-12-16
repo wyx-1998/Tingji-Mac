@@ -435,6 +435,19 @@ def _summary_items(v) -> list[dict]:
     return out
 
 
+def has_summary_content(d: dict | None) -> bool:
+    """Return True if a cleaned summary dict contains at least one non-empty field."""
+    if not isinstance(d, dict):
+        return False
+    return bool(
+        d.get("summary")
+        or d.get("key_points")
+        or d.get("decisions")
+        or d.get("action_items")
+        or d.get("open_questions")
+    )
+
+
 def clean_summary_json(d: dict) -> dict:
     """summary.json 的规范化出口：解析与手动编辑（PUT /summary）共用，
     保证落盘结构一致、旧字符串条目向上兼容。"""
@@ -524,8 +537,9 @@ def update_live_minutes(
     t0 = time.time()
     raw = _chat_retry(prompt, cfg, json_mode=True)
     parsed = _parse_summary_json(raw)
-    if parsed:
-        _log("info", f"实时纪要增量更新完成（新增 {len(lines)} 句，耗时 {time.time() - t0:.1f}s）")
+    if not has_summary_content(parsed):
+        return None
+    _log("info", f"实时纪要增量更新完成（新增 {len(lines)} 句，耗时 {time.time() - t0:.1f}s）")
     return parsed
 
 
@@ -550,22 +564,35 @@ def summarize(processed_md: str, cfg: LLMConfig, on_log=None, meeting_context: s
     def _sum_one(i: int, c: str):
         t0 = time.time()
         _log("info", f"总结第 {i+1}/{len(chunks)} 块 ...")
-        res = _chat_retry(ctx + SUMMARIZE_PROMPT.format(input=c), cfg, json_mode=True)
-        _log("info", f"总结第 {i+1}/{len(chunks)} 块完成 ({time.time()-t0:.1f}s)")
-        return i, res
+        try:
+            res = _chat_retry(ctx + SUMMARIZE_PROMPT.format(input=c), cfg, json_mode=True)
+            _log("info", f"总结第 {i+1}/{len(chunks)} 块完成 ({time.time()-t0:.1f}s)")
+            return i, res, None
+        except Exception as e:
+            log.warning("summarize chunk %d failed: %s", i + 1, e)
+            _log("warn", f"总结第 {i+1}/{len(chunks)} 块失败（{e}），将跳过该块继续合并")
+            return i, None, e
 
+    last_err = None
     if cfg.mode == "api" and len(chunks) > 1:
         with ThreadPoolExecutor(max_workers=min(3, len(chunks))) as pool:
             futs = [pool.submit(_sum_one, i, c) for i, c in enumerate(chunks)]
             for fut in as_completed(futs):
-                idx, res = fut.result()
+                idx, res, err = fut.result()
                 partials[idx] = res
+                if err is not None:
+                    last_err = err
     else:
         for i, c in enumerate(chunks):
-            idx, res = _sum_one(i, c)
+            idx, res, err = _sum_one(i, c)
             partials[idx] = res
+            if err is not None:
+                last_err = err
+    valid_partials = [p for p in partials if p]
+    if not valid_partials:
+        raise last_err or RuntimeError("所有分块总结均失败")
     _log("info", "合并总结 ...")
-    raw = _chat_retry(ctx + REDUCE_PROMPT.format(input="\n\n".join(partials)), cfg, json_mode=True)
+    raw = _chat_retry(ctx + REDUCE_PROMPT.format(input="\n\n".join(valid_partials)), cfg, json_mode=True)
     _log("info", "总结完成")
     return _parse_summary_json(raw) or raw
 

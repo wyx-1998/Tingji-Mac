@@ -55,9 +55,32 @@ function parseClockSec(str) {
   const h = m[1] !== undefined ? parseInt(m[1], 10) : 0;
   return h * 3600 + parseInt(m[2], 10) * 60 + parseInt(m[3], 10);
 }
+let meetingLoaded = false;
+let audioAvailable = false;
+let pendingReloadAfterEdit = false;
+let copyFeedbackTimer = null;
+
+function setAudioAvailable(ok) {
+  audioAvailable = !!ok;
+  const unavail = document.getElementById('audio-unavailable');
+  const rate = document.getElementById('playback-rate');
+  const skip = document.getElementById('skip-silence');
+  if (audioPlayer) audioPlayer.classList.toggle('hidden', !audioAvailable);
+  if (unavail) unavail.classList.toggle('hidden', audioAvailable);
+  if (rate) rate.disabled = !audioAvailable;
+  if (skip) skip.disabled = !audioAvailable;
+}
+
+audioPlayer.addEventListener('error', () => setAudioAvailable(false));
+audioPlayer.addEventListener('loadedmetadata', () => setAudioAvailable(true));
+audioPlayer.addEventListener('canplay', () => setAudioAvailable(true));
+
 function seekToSec(sec) {
+  if (!audioAvailable) return;
   const v = Number(sec);
-  if (isFinite(v) && v >= 0) audioPlayer.currentTime = v;
+  if (isFinite(v) && v >= 0) {
+    try { audioPlayer.currentTime = v; } catch (e) {}
+  }
 }
 function topicAt(sec) {
   const segs = (currentTopics && currentTopics.segments) || [];
@@ -87,9 +110,27 @@ function syncLayoutMode() {
     const sumBtn = document.querySelector('.tab-btn[data-tab="summary"]');
     if (sumBtn) sumBtn.click();
   }
+  updateTitleOverflow();
+  const q = document.getElementById('search-input')?.value;
+  if (q && q.trim()) doSearch(q);
 }
 
 window.addEventListener('resize', syncLayoutMode);
+
+// D13: 统一清理所有旧高亮，保证原文任意时刻仅有一句处于 active
+function setActiveTranscriptLine(idx, shouldScroll) {
+  document.querySelectorAll('#transcript .transcript-line.active').forEach(el => el.classList.remove('active'));
+  const line = document.querySelector(`#transcript .transcript-line[data-idx="${idx}"]`);
+  if (!line) {
+    activeLine = null;
+    lastIdx = -1;
+    return;
+  }
+  line.classList.add('active');
+  activeLine = line;
+  lastIdx = idx;
+  if (shouldScroll) line.scrollIntoView({ behavior: 'smooth', block: 'center' });
+}
 
 // 跳到原句：宽屏双栏保留左栏纪要不动，直接高亮滚动右栏原文；窄屏才切原文 tab
 function jumpToSentence(idx, seek) {
@@ -101,14 +142,7 @@ function jumpToSentence(idx, seek) {
     const rawTab = document.querySelector('.tab-btn[data-tab="raw"]');
     if (rawTab && !document.getElementById('tab-raw').classList.contains('active')) rawTab.click();
   }
-  const line = document.querySelector(`#transcript .transcript-line[data-idx="${idx}"]`);
-  if (line) {
-    if (activeLine && activeLine !== line) activeLine.classList.remove('active');
-    line.classList.add('active');
-    activeLine = line;
-    lastIdx = idx;
-    line.scrollIntoView({ behavior: 'smooth', block: 'center' });
-  }
+  setActiveTranscriptLine(idx, true);
 }
 // fmtDate / escapeHtml / statusLabel 见 static/common.js
 // 颜色走 CSS var(--spk-N)，这里只需一个取模基数（与 style.css/meeting.css 的 spk-0..6 对齐）。
@@ -185,7 +219,20 @@ function renderSummaryJson(d) {
     ? html : '<p class="empty-state">（暂无总结）</p>';
 }
 
-function buildCopyMinutesText() {
+function hasSummaryContent() {
+  if (currentSummaryJson) {
+    const d = currentSummaryJson;
+    if (d.summary || (d.key_points && d.key_points.length) || (d.decisions && d.decisions.length) ||
+        (d.action_items && d.action_items.length) || (d.open_questions && d.open_questions.length)) {
+      return true;
+    }
+  }
+  return !!(currentSummary && currentSummary.trim());
+}
+
+// P0-13 / D05: 默认「复制纪要」严格仅含 AI 纪要，绝不夹带个人笔记，也不回退复制原文逐字稿
+function buildCopyMinutesText(includeNotes = false) {
+  if (!hasSummaryContent()) return '';
   const title = document.getElementById('m-title').textContent || '会议纪要';
   const lines = [`# ${title}`];
   if (currentSummaryJson) {
@@ -197,49 +244,104 @@ function buildCopyMinutesText() {
       lines.push('', `## ${heading}`);
       for (const item of arr) {
         const text = typeof item === 'string' ? item : (item.text || '');
-        lines.push(`${prefix}${applySpkToText(text)}`);
+        if (text) lines.push(`${prefix}${applySpkToText(text)}`);
       }
     };
     fmtList('核心要点', currentSummaryJson.key_points, '- ');
     fmtList('关键决议', currentSummaryJson.decisions, '- ');
     fmtList('待办事项', currentSummaryJson.action_items, '- [ ] ');
     fmtList('待讨论问题', currentSummaryJson.open_questions, '- ');
-  } else if (currentSummary) {
+  } else if (currentSummary && currentSummary.trim()) {
     lines.push('', applySpeakerNamesToMd(currentSummary));
-  } else if (currentProcessed) {
-    lines.push('', applySpeakerNamesToMd(currentProcessed));
-  } else if (allSentences.length) {
-    lines.push('', ...allSentences.map(s => `[${fmtTs(s.start)}] ${spkLabel(s.spk)}：${s.text}`));
   }
-  if (meetingNotes.length) {
+  if (includeNotes && meetingNotes.length) {
     lines.push('', '## 个人笔记');
     for (const n of meetingNotes) lines.push(`- ${n.text}`);
   }
   return lines.join('\n').trim();
 }
 
+function updateCopyMinutesButtons() {
+  const ready = meetingLoaded && hasSummaryContent();
+  const btn = document.getElementById('copy-minutes-btn');
+  const withNotesBtn = document.getElementById('copy-minutes-with-notes-btn');
+  if (btn) {
+    btn.disabled = !ready;
+    btn.title = ready ? '一键复制结构化纪要（不含个人笔记）' : '尚未生成 AI 纪要';
+  }
+  if (withNotesBtn) {
+    withNotesBtn.disabled = !ready;
+    withNotesBtn.textContent = meetingNotes.length
+      ? `复制纪要（含 ${meetingNotes.length} 条个人笔记）`
+      : '复制纪要（含个人笔记）';
+  }
+}
+
 const copyMinutesBtn = document.getElementById('copy-minutes-btn');
 if (copyMinutesBtn) {
   copyMinutesBtn.addEventListener('click', async () => {
-    const text = buildCopyMinutesText();
-    try {
-      await navigator.clipboard.writeText(text);
-    } catch {
-      const ta = document.createElement('textarea');
-      ta.value = text;
-      document.body.appendChild(ta);
-      ta.select();
-      document.execCommand('copy');
-      ta.remove();
+    const text = buildCopyMinutesText(false);
+    if (!text) return;
+    const ok = await copyTextReliable(text);
+    if (!ok) {
+      showToast('复制失败：请检查剪贴板权限', 'error');
+      return;
     }
+    if (copyFeedbackTimer) clearTimeout(copyFeedbackTimer);
     copyMinutesBtn.textContent = '✓ 已复制';
     copyMinutesBtn.classList.add('copied');
-    setTimeout(() => {
+    showToast('已复制纪要（不含个人笔记）', 'ok');
+    copyFeedbackTimer = setTimeout(() => {
       copyMinutesBtn.textContent = '复制纪要';
       copyMinutesBtn.classList.remove('copied');
+      copyFeedbackTimer = null;
     }, 1800);
   });
 }
+
+const copyMinutesWithNotesBtn = document.getElementById('copy-minutes-with-notes-btn');
+if (copyMinutesWithNotesBtn) {
+  copyMinutesWithNotesBtn.addEventListener('click', async () => {
+    const text = buildCopyMinutesText(true);
+    if (!text) return;
+    const ok = await copyTextReliable(text);
+    showToast(ok ? '已复制纪要（含个人笔记）' : '复制失败：请检查剪贴板权限', ok ? 'ok' : 'error');
+  });
+}
+
+// D16: 窄窗长标题溢出时提供展开查看全名入口
+function updateTitleOverflow() {
+  const h1 = document.getElementById('m-title');
+  const btn = document.getElementById('m-title-expand');
+  const pop = document.getElementById('m-title-full');
+  if (!h1 || !btn) return;
+  const overflow = meetingLoaded && h1.scrollWidth > h1.clientWidth + 2;
+  btn.classList.toggle('hidden', !overflow);
+  if (!overflow && pop) {
+    pop.classList.add('hidden');
+    btn.setAttribute('aria-expanded', 'false');
+  }
+}
+const titleExpandBtn = document.getElementById('m-title-expand');
+if (titleExpandBtn) {
+  titleExpandBtn.addEventListener('click', () => {
+    const pop = document.getElementById('m-title-full');
+    if (!pop) return;
+    const willOpen = pop.classList.contains('hidden');
+    pop.textContent = document.getElementById('m-title').textContent || '';
+    pop.classList.toggle('hidden', !willOpen);
+    titleExpandBtn.setAttribute('aria-expanded', String(willOpen));
+  });
+}
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    const pop = document.getElementById('m-title-full');
+    if (pop && !pop.classList.contains('hidden')) {
+      pop.classList.add('hidden');
+      if (titleExpandBtn) titleExpandBtn.setAttribute('aria-expanded', 'false');
+    }
+  }
+});
 
 // 时间轴折叠控制（窄边栏默认收起省空间，宽屏默认展开）
 const timelinesBox = document.getElementById('timelines-box');
@@ -256,22 +358,79 @@ if (timelinesToggleBtn) {
   });
 }
 
-audioPlayer.src = `/api/meetings/${meetingId}/audio`;
-
-document.querySelectorAll('.tab-btn').forEach(btn => {
+// D07: Tab 切换同步 aria-selected + 左右方向键支持
+const tabBtns = Array.from(document.querySelectorAll('.tab-btn'));
+tabBtns.forEach(btn => {
   btn.addEventListener('click', async () => {
     if (editingTab && editDirty && !await confirmDialog('当前编辑尚未保存，切换后将丢弃修改，继续？')) return;
     if (editingTab) { editingTab = null; editDirty = false; renderAll(); }
-    document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+    tabBtns.forEach(b => {
+      const on = b === btn;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-selected', String(on));
+    });
     document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
-    btn.classList.add('active');
     document.getElementById(`tab-${btn.dataset.tab}`).classList.add('active');
     syncLayoutMode();
+    document.querySelectorAll('#transcript .transcript-line.active').forEach(el => el.classList.remove('active'));
     activeLine = null;
     lastIdx = -1;
     doSearch(document.getElementById('search-input').value);
   });
+  btn.addEventListener('keydown', (e) => {
+    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+    const visibleTabs = tabBtns.filter(b => b.offsetParent !== null);
+    const idx = visibleTabs.indexOf(btn);
+    if (idx < 0) return;
+    e.preventDefault();
+    const next = visibleTabs[(idx + (e.key === 'ArrowRight' ? 1 : -1) + visibleTabs.length) % visibleTabs.length];
+    if (next) { next.focus(); next.click(); }
+  });
 });
+
+// D09: 未保存编辑时拦截顶栏返回与跳转设置
+async function confirmLeaveIfDirty() {
+  if (editingTab && editDirty) {
+    return await confirmDialog('当前编辑尚未保存，离开将丢弃修改，确定继续？', {
+      okText: '放弃并离开',
+      cancelText: '继续编辑',
+      danger: true,
+    });
+  }
+  return true;
+}
+
+const meetingBackLink = document.getElementById('meeting-back-link');
+if (meetingBackLink) {
+  meetingBackLink.addEventListener('click', async (e) => {
+    if (!(editingTab && editDirty)) return;
+    e.preventDefault();
+    if (await confirmLeaveIfDirty()) location.href = meetingBackLink.getAttribute('href') || '/';
+  });
+}
+
+// P1-20: 统一递归 setTimeout 任务轮询（校验 r.ok，避免 setInterval 重叠请求）
+function pollTaskUntilDone(taskId, onProgress, terminalStatuses) {
+  return new Promise((resolve, reject) => {
+    let failCount = 0;
+    const step = async () => {
+      try {
+        const r = await fetch(`/api/tasks/${taskId}`);
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        const s = await r.json();
+        failCount = 0;
+        if (onProgress) onProgress(s);
+        if (terminalStatuses.includes(s.status)) { resolve(s); return; }
+        if (s.status === 'error') { reject(new Error(s.error || '处理失败')); return; }
+      } catch (e) {
+        failCount++;
+        if (failCount >= 5) { reject(e); return; }
+      }
+      setTimeout(step, 2000);
+    };
+    setTimeout(step, 1200);
+  });
+}
 
 document.getElementById('export-btn').addEventListener('click', () => {
   const fmt = document.getElementById('export-format').value;
@@ -297,16 +456,7 @@ async function runPolish() {
     const r = await fetch(`/api/meetings/${meetingId}/retry-llm`, { method: 'POST' });
     if (!r.ok) throw new Error('提交失败');
     const { task_id } = await r.json();
-    await new Promise((resolve, reject) => {
-      const timer = setInterval(async () => {
-        try {
-          const s = await fetch(`/api/tasks/${task_id}`).then(x => x.json());
-          setBusy(`整理中… ${s.progress}%`);
-          if (s.status === 'done') { clearInterval(timer); resolve(); }
-          else if (s.status === 'error') { clearInterval(timer); reject(new Error(s.error || '整理失败')); }
-        } catch (e) { clearInterval(timer); reject(e); }
-      }, 2000);
-    });
+    await pollTaskUntilDone(task_id, s => setBusy(`整理中… ${s.progress || 0}%`), ['done']);
     location.reload();
   } catch (e) {
     await alertDialog('整理失败: ' + e.message);
@@ -333,17 +483,7 @@ resumeBtn.addEventListener('click', async () => {
       location.reload();
     } else if ((d.action === 'run_pipeline' || d.action === 'retry_llm' || d.action === 'recover_live') && d.task_id) {
       resumeBtn.textContent = '恢复中…';
-      await new Promise((resolve, reject) => {
-        const timer = setInterval(async () => {
-          try {
-            const s = await fetch(`/api/tasks/${d.task_id}`).then(x => x.json());
-            resumeBtn.textContent = `恢复中… ${s.progress}%`;
-            // run_pipeline/recover_live 终态是 asr_done（识别完成即停，整理靠手动）
-            if (s.status === 'done' || s.status === 'asr_done') { clearInterval(timer); resolve(); }
-            else if (s.status === 'error') { clearInterval(timer); reject(new Error(s.error || '处理失败')); }
-          } catch (e) { clearInterval(timer); reject(e); }
-        }, 2000);
-      });
+      await pollTaskUntilDone(d.task_id, s => { resumeBtn.textContent = `恢复中… ${s.progress || 0}%`; }, ['done', 'asr_done']);
       location.reload();
     } else {
       await alertDialog('当前状态无需恢复（' + (d.reason || 'no_action') + '）。');
@@ -367,9 +507,18 @@ document.getElementById('polish-warning-close').addEventListener('click', async 
   document.getElementById('polish-warning').classList.add('hidden');
 });
 const polishSetupModal = document.getElementById('polish-setup-modal');
-function openPolishSetup() {
+function closePolishSetup() {
+  closeModal(polishSetupModal);
+}
+async function openPolishSetup() {
   const title = document.getElementById('polish-setup-title');
   if (title) title.textContent = currentStatus === 'asr_done' ? '开始整理' : '重新整理';
+  if (!templates.length) {
+    try {
+      const td = await fetch('/api/settings/templates').then(r => r.json());
+      templates = td.templates || [];
+    } catch (e) {}
+  }
   const sel = document.getElementById('modal-template-select');
   if (sel) {
     sel.innerHTML = templates.map(t => `<option value="${t.id}">${escapeHtml(t.name)}</option>`).join('');
@@ -377,10 +526,10 @@ function openPolishSetup() {
   }
   const ctx = document.getElementById('modal-meeting-context');
   if (ctx) ctx.value = meetingContext;
-  polishSetupModal.classList.remove('hidden');
+  openModal(polishSetupModal, { focus: '#modal-template-select', onEsc: closePolishSetup });
 }
-document.getElementById('polish-setup-cancel').addEventListener('click', () => polishSetupModal.classList.add('hidden'));
-polishSetupModal.addEventListener('click', e => { if (e.target === polishSetupModal) polishSetupModal.classList.add('hidden'); });
+document.getElementById('polish-setup-cancel').addEventListener('click', closePolishSetup);
+polishSetupModal.addEventListener('click', e => { if (e.target === polishSetupModal) closePolishSetup(); });
 document.getElementById('polish-setup-confirm').addEventListener('click', async () => {
   const sel = document.getElementById('modal-template-select');
   const ctx = document.getElementById('modal-meeting-context');
@@ -388,11 +537,11 @@ document.getElementById('polish-setup-confirm').addEventListener('click', async 
   if (sel) payload.template = sel.value;
   if (ctx) payload.meeting_context = ctx.value;
   await savePrePolish(payload);
-  polishSetupModal.classList.add('hidden');
+  closePolishSetup();
   runPolish();
 });
-document.getElementById('settings-btn').addEventListener('click', () => {
-  location.href = '/?settings=1';
+document.getElementById('settings-btn').addEventListener('click', async () => {
+  if (await confirmLeaveIfDirty()) location.href = '/?settings=1';
 });
 
 function renderRaw(container, sentences, clickable) {
@@ -425,8 +574,10 @@ function renderRaw(container, sentences, clickable) {
     if (!clickable) return;
     const line = e.target.closest('.transcript-line');
     if (!line) return;
-    const s = sentences[Number(line.dataset.idx)];
-    if (s) audioPlayer.currentTime = s.start / 1000;
+    const idx = Number(line.dataset.idx);
+    const s = sentences[idx];
+    setActiveTranscriptLine(idx, false);
+    if (s) seekToSec(s.start / 1000);
   };
   container.ondblclick = (e) => {
     if (e.target.closest('.note-btn')) return;  // 双击笔记按钮不当成编辑句子
@@ -477,13 +628,9 @@ function highlightSentence(ms) {
   let idx = (lastIdx >= 0 && allSentences[lastIdx] && ms >= allSentences[lastIdx].start) ? lastIdx : 0;
   while (idx + 1 < allSentences.length && allSentences[idx + 1].start <= ms) idx++;
   while (idx > 0 && allSentences[idx].start > ms) idx--;
-  lastIdx = idx;
   const line = lines[idx];
-  if (!line || activeLine === line) return;
-  if (activeLine) activeLine.classList.remove('active');
-  line.classList.add('active');
-  activeLine = line;
-  line.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  if (!line || activeLine === line) { lastIdx = idx; return; }
+  setActiveTranscriptLine(idx, true);
 }
 
 function highlightCompare(ms) {
@@ -716,6 +863,8 @@ function renderAll() {
   activeLine = null;
   lastIdx = -1;
   updateEditButtons();
+  updateCopyMinutesButtons();
+  updateTitleOverflow();
 }
 
 // === 整理版 / 总结 二次编辑 ===
@@ -795,12 +944,14 @@ document.getElementById('sum-edit-btn').addEventListener('click', () => {
   if (currentSummaryJson) {
     el.innerHTML = `
       <div class="sum-edit">
-        <label class="sum-edit-field">概述<textarea id="sum-edit-summary" class="md-editor" rows="4"></textarea></label>
+        <label class="sum-edit-field">概述<textarea id="sum-edit-summary" class="md-editor" rows="3"></textarea></label>
+        <label class="sum-edit-field">核心要点（一行一条，行尾可带 [m:ss] 时间戳）<textarea id="sum-edit-keypoints" class="md-editor" rows="4"></textarea></label>
         <label class="sum-edit-field">决议（一行一条，行尾可带 [m:ss] 时间戳）<textarea id="sum-edit-decisions" class="md-editor" rows="4"></textarea></label>
         <label class="sum-edit-field">待办（一行一条，行尾可带 [m:ss] 时间戳）<textarea id="sum-edit-actions" class="md-editor" rows="4"></textarea></label>
-        <label class="sum-edit-field">待讨论（一行一条，行尾可带 [m:ss] 时间戳）<textarea id="sum-edit-open" class="md-editor" rows="4"></textarea></label>
+        <label class="sum-edit-field">待讨论（一行一条，行尾可带 [m:ss] 时间戳）<textarea id="sum-edit-open" class="md-editor" rows="3"></textarea></label>
       </div>${editBar}`;
     document.getElementById('sum-edit-summary').value = currentSummaryJson.summary || '';
+    document.getElementById('sum-edit-keypoints').value = (currentSummaryJson.key_points || []).map(summaryItemToLine).join('\n');
     document.getElementById('sum-edit-decisions').value = (currentSummaryJson.decisions || []).map(summaryItemToLine).join('\n');
     document.getElementById('sum-edit-actions').value = (currentSummaryJson.action_items || []).map(summaryItemToLine).join('\n');
     document.getElementById('sum-edit-open').value = (currentSummaryJson.open_questions || []).map(summaryItemToLine).join('\n');
@@ -817,7 +968,9 @@ document.getElementById('sum-edit-btn').addEventListener('click', () => {
     if (currentSummaryJson) {
       const splitItems = id => document.getElementById(id).value.split('\n').map(s => s.trim()).filter(Boolean).map(summaryLineToItem);
       payload = { summary_json: {
+        ...currentSummaryJson,
         summary: document.getElementById('sum-edit-summary').value.trim(),
+        key_points: splitItems('sum-edit-keypoints'),
         decisions: splitItems('sum-edit-decisions'),
         action_items: splitItems('sum-edit-actions'),
         open_questions: splitItems('sum-edit-open'),
@@ -851,22 +1004,30 @@ document.getElementById('sum-edit-btn').addEventListener('click', () => {
 
 function applySpeakerFilterToTranscript() {
   const lines = document.querySelectorAll('#transcript .transcript-line');
+  let visibleCount = 0;
   for (const line of lines) {
     const idx = Number(line.dataset.idx);
     const s = allSentences[idx];
     const hide = activeSpeakerFilter !== null && s && Number(s.spk) !== activeSpeakerFilter;
     line.classList.toggle('spk-filtered-out', hide);
+    if (!hide) visibleCount++;
   }
   document.querySelectorAll('#speakers-bar .spk-chip').forEach(ch => {
-    ch.classList.toggle('filter-active', activeSpeakerFilter !== null && Number(ch.dataset.spk) === activeSpeakerFilter);
+    const on = activeSpeakerFilter !== null && Number(ch.dataset.spk) === activeSpeakerFilter;
+    ch.classList.toggle('filter-active', on);
+    const fb = ch.querySelector('.spk-filter-btn');
+    if (fb) fb.setAttribute('aria-pressed', String(on));
   });
   const badge = document.getElementById('spk-filter-badge');
+  const paneHead = document.querySelector('#tab-raw .pane-header');
   if (badge) {
     if (activeSpeakerFilter !== null) {
-      badge.textContent = `只看：${spkLabel(activeSpeakerFilter)} ×`;
+      badge.textContent = `只看：${spkLabel(activeSpeakerFilter)}（${visibleCount} 句）×`;
       badge.classList.remove('hidden');
+      if (paneHead) paneHead.classList.add('has-filter');
     } else {
       badge.classList.add('hidden');
+      if (paneHead) paneHead.classList.remove('has-filter');
     }
   }
 }
@@ -874,6 +1035,13 @@ function applySpeakerFilterToTranscript() {
 function setSpeakerFilter(spk) {
   activeSpeakerFilter = (activeSpeakerFilter === spk) ? null : spk;
   applySpeakerFilterToTranscript();
+  // D07: 窄窗下选中说话人筛选后若停在非原文 Tab，自动切到原文并显示筛选条
+  if (activeSpeakerFilter !== null && !isDualPaneMode()) {
+    const rawTab = document.querySelector('.tab-btn[data-tab="raw"]');
+    if (rawTab && !document.getElementById('tab-raw').classList.contains('active')) rawTab.click();
+  }
+  const q = document.getElementById('search-input')?.value;
+  if (q && q.trim()) doSearch(q);
 }
 
 const spkFilterBadge = document.getElementById('spk-filter-badge');
@@ -891,21 +1059,24 @@ function renderSpeakersBar(count) {
     return;
   }
   bar.classList.remove('hidden');
-  bar.innerHTML = '<span class="label">说话人</span>';
+  bar.innerHTML = `<span class="label">说话人（${count}）</span>`;
   for (let i = 0; i < count; i++) {
     const chip = document.createElement('span');
-    chip.className = `spk-chip ${spkClass(i)}${activeSpeakerFilter === i ? ' filter-active' : ''}`;
+    const on = activeSpeakerFilter === i;
+    const name = spkLabel(i);
+    chip.className = `spk-chip ${spkClass(i)}${on ? ' filter-active' : ''}`;
     chip.dataset.spk = i;
-    chip.title = '单击筛选只看 TA 的发言，点 ✎ 改名';
-    chip.innerHTML = `<span class="spk-name">${escapeHtml(spkLabel(i))}</span><span class="edit" title="重命名说话人">✎</span>`;
-    chip.addEventListener('click', (e) => {
+    chip.innerHTML =
+      `<button type="button" class="spk-filter-btn" aria-pressed="${on}" title="点击筛选只看 ${escapeHtml(name)} 的发言">${escapeHtml(name)}</button>` +
+      `<button type="button" class="spk-edit-btn" title="重命名 ${escapeHtml(name)}" aria-label="重命名 ${escapeHtml(name)}">✎</button>`;
+    chip.querySelector('.spk-filter-btn').addEventListener('click', () => {
       if (mergeMode) { onMergeChipClick(i, chip); return; }
-      if (e.target.closest('.edit')) {
-        e.stopPropagation();
-        editSpeaker(i);
-        return;
-      }
       setSpeakerFilter(i);
+    });
+    chip.querySelector('.spk-edit-btn').addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (mergeMode) { onMergeChipClick(i, chip); return; }
+      editSpeaker(i);
     });
     bar.appendChild(chip);
   }
@@ -918,27 +1089,26 @@ function renderTimeline() {
   const el = document.getElementById('speaker-timeline');
   if (!el) return;
   if (!allSentences.length) { el.innerHTML = ''; return; }
-  const dur = {}, firstStart = {};
-  for (const s of allSentences) {
+  const dur = {}, firstIdx = {};
+  for (let i = 0; i < allSentences.length; i++) {
+    const s = allSentences[i];
     const spk = Number(s.spk);
-    dur[spk] = (dur[spk] || 0) + Math.max(0, (s.end || s.start) - s.start);
-    if (!(spk in firstStart)) firstStart[spk] = s.start;
+    dur[spk] = (dur[spk] || 0) + Math.max(100, (s.end || s.start) - s.start);
+    if (!(spk in firstIdx)) firstIdx[spk] = i;
   }
   const spks = Object.keys(dur).map(Number).sort((a, b) => a - b);
   const total = spks.reduce((a, s) => a + dur[s], 0) || 1;
   el.innerHTML = spks.map(spk => {
     const pct = (dur[spk] / total) * 100;
-    return `<div class="tl-seg" data-spk="${spk}" role="button" tabindex="0" style="flex:${dur[spk]};background:var(--spk-${spk % 7})" title="${escapeHtml(spkLabel(spk))} · 发言 ${pct.toFixed(0)}%，点击定位"><span>${escapeHtml(spkLabel(spk))} ${pct.toFixed(0)}%</span></div>`;
+    const compact = pct < 9 || spks.length > 8;
+    const labelHtml = compact ? '' : `<span>${escapeHtml(spkLabel(spk))} ${pct.toFixed(0)}%</span>`;
+    return `<div class="tl-seg${compact ? ' tl-compact' : ''}" data-spk="${spk}" role="button" tabindex="0" style="flex:${dur[spk]};background:var(--tl-bg-${spk % 7})" title="${escapeHtml(spkLabel(spk))} · 发言 ${pct.toFixed(0)}%，点击定位">${labelHtml}</div>`;
   }).join('');
   el.querySelectorAll('.tl-seg').forEach(seg => {
     const go = () => {
       const spk = Number(seg.dataset.spk);
-      const start = (firstStart[spk] || 0) / 1000;
-      audioPlayer.currentTime = start;
-      const rawTab = document.querySelector('.tab-btn[data-tab="raw"]');
-      if (rawTab && !document.getElementById('tab-raw').classList.contains('active')) rawTab.click();
-      lastIdx = -1;
-      highlightSentence(start * 1000);
+      const idx = firstIdx[spk] ?? 0;
+      jumpToSentence(idx, true);
     };
     seg.addEventListener('click', go);
     seg.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); go(); } });
@@ -969,6 +1139,9 @@ function rebuildNotesIndex() {
 }
 
 async function refreshNotes() {
+  const rawPanel = document.getElementById('tab-raw');
+  const prevScroll = rawPanel ? rawPanel.scrollTop : 0;
+  const prevActiveIdx = lastIdx;
   try {
     const d = await fetch(`/api/meetings/${meetingId}/notes`).then(r => r.json());
     meetingNotes = d.notes || [];
@@ -976,7 +1149,12 @@ async function refreshNotes() {
   rebuildNotesIndex();
   renderRaw(document.getElementById('transcript'), allSentences, true);
   _transcriptLines = document.querySelectorAll('#transcript .transcript-line');
+  // D06: 写/删笔记重绘原文后立即恢复说话人筛选、高亮与滚动位置
+  applySpeakerFilterToTranscript();
+  if (prevActiveIdx >= 0) setActiveTranscriptLine(prevActiveIdx, false);
+  if (rawPanel) rawPanel.scrollTop = prevScroll;
   renderNotesSection();
+  updateCopyMinutesButtons();
   doSearch(document.getElementById('search-input').value);
 }
 
@@ -1060,9 +1238,6 @@ function openNoteModal(idx, note) {
 }
 document.getElementById('note-cancel').addEventListener('click', () => closeModal(noteModal));
 noteModal.addEventListener('click', e => { if (e.target === noteModal) closeModal(noteModal); });
-document.addEventListener('keydown', e => {
-  if (e.key === 'Escape' && !noteModal.classList.contains('hidden')) closeModal(noteModal);
-});
 document.getElementById('note-save').addEventListener('click', async () => {
   const hint = document.getElementById('note-hint');
   const saveBtn = document.getElementById('note-save');
@@ -1206,19 +1381,12 @@ async function runTopicGeneration(isRegen) {
       throw new Error(err.detail || '提交失败');
     }
     const { task_id } = await r.json();
-    await new Promise((resolve, reject) => {
-      const timer = setInterval(async () => {
-        try {
-          const s = await fetch(`/api/tasks/${task_id}`).then(x => x.json());
-          progBtn.textContent = `生成中… ${s.progress}%`;
-          if (s.status === 'done') { clearInterval(timer); resolve(); }
-          else if (s.status === 'error') { clearInterval(timer); reject(new Error(s.error || '生成失败')); }
-        } catch (e) { clearInterval(timer); reject(e); }
-      }, 2000);
-    });
+    await pollTaskUntilDone(task_id, s => { progBtn.textContent = `生成中… ${s.progress || 0}%`; }, ['done']);
     await refreshTopics();
-    // 议题变了，纪要 chip 的 title（所属议题）也要跟着刷新
-    document.getElementById('summary-md').innerHTML = currentSummaryJson ? renderSummaryJson(currentSummaryJson) : renderMd(currentSummary);
+    // D15: 若用户正在编辑纪要草稿，绝不覆盖 #summary-md DOM！
+    if (editingTab !== 'summary') {
+      document.getElementById('summary-md').innerHTML = currentSummaryJson ? renderSummaryJson(currentSummaryJson) : renderMd(currentSummary);
+    }
   } catch (e) {
     await alertDialog('议题时间轴生成失败: ' + e.message);
   } finally {
@@ -1250,9 +1418,6 @@ function openTopicModal(i) {
 }
 document.getElementById('topic-modal-cancel').addEventListener('click', () => closeModal(topicModal));
 topicModal.addEventListener('click', e => { if (e.target === topicModal) closeModal(topicModal); });
-document.addEventListener('keydown', e => {
-  if (e.key === 'Escape' && !topicModal.classList.contains('hidden')) closeModal(topicModal);
-});
 
 async function saveTopicSegments(segs) {
   const hint = document.getElementById('topic-modal-hint');
@@ -1267,7 +1432,10 @@ async function saveTopicSegments(segs) {
     topicsEditMode = segs.length > 0 ? topicsEditMode : false;
     closeModal(topicModal);
     renderTopicTimeline();
-    document.getElementById('summary-md').innerHTML = currentSummaryJson ? renderSummaryJson(currentSummaryJson) : renderMd(currentSummary);
+    // D15 (UI-P0): 保存议题时若纪要正在编辑中，严禁重写 #summary-md，保护未提交草稿
+    if (editingTab !== 'summary') {
+      document.getElementById('summary-md').innerHTML = currentSummaryJson ? renderSummaryJson(currentSummaryJson) : renderMd(currentSummary);
+    }
     return true;
   } catch (e) {
     hint.textContent = '保存失败: ' + e.message;
@@ -1406,11 +1574,10 @@ function editSentence(idx) {
   document.getElementById('edit-add-hotword').checked = false;
   editHint.textContent = '';
   editHint.style.color = '';
-  editModal.classList.remove('hidden');
-  setTimeout(() => editText.focus(), 50);
+  openModal(editModal, { focus: '#edit-text', onEsc: () => closeModal(editModal) });
 }
-document.getElementById('edit-cancel').addEventListener('click', () => editModal.classList.add('hidden'));
-editModal.addEventListener('click', e => { if (e.target === editModal) editModal.classList.add('hidden'); });
+document.getElementById('edit-cancel').addEventListener('click', () => closeModal(editModal));
+editModal.addEventListener('click', e => { if (e.target === editModal) closeModal(editModal); });
 document.getElementById('edit-save').addEventListener('click', async () => {
   if (editingIdx < 0) return;
   const text = editText.value.trim();
@@ -1452,7 +1619,7 @@ document.getElementById('edit-save').addEventListener('click', async () => {
     editHint.style.color = 'var(--moss)';
     editHint.textContent = msg;
     setTimeout(() => {
-      editModal.classList.add('hidden');
+      closeModal(editModal);
       if (speakerChanged) {
         load();  // 说话人变了要重拉全部（spk_count/名字/对照都变）
       } else {
@@ -1472,8 +1639,16 @@ let searchHits = [];
 let searchIdx = -1;
 let searchTimer = null;
 
-function activePanel() {
-  return document.querySelector('.panel.active') || document.body;
+// D03: 宽屏双栏同时搜索左栏与右侧常驻原文，并跳过已过滤/隐藏节点与控件文案
+function activeSearchRoots() {
+  const roots = [];
+  const active = document.querySelector('.panel.active');
+  if (active) roots.push(active);
+  if (isDualPaneMode()) {
+    const raw = document.getElementById('tab-raw');
+    if (raw && !roots.includes(raw)) roots.push(raw);
+  }
+  return roots.length ? roots : [document.body];
 }
 function clearSearchMarks() {
   document.querySelectorAll('mark.search-hit').forEach(m => {
@@ -1487,10 +1662,16 @@ function clearSearchMarks() {
 function highlightInElement(root, query) {
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
     acceptNode(node) {
-      const p = node.parentNode;
+      const p = node.parentElement;
       if (!p) return NodeFilter.FILTER_REJECT;
       const tag = p.nodeName;
-      if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'MARK' || tag === 'TEXTAREA') return NodeFilter.FILTER_REJECT;
+      if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'MARK' || tag === 'TEXTAREA' || tag === 'INPUT' || tag === 'BUTTON' || tag === 'SELECT') {
+        return NodeFilter.FILTER_REJECT;
+      }
+      if (p.closest('.hidden, .spk-filtered-out, .md-tools, .pane-header, .md-edit-bar, .notes-head, .live-draft-banner')) {
+        return NodeFilter.FILTER_REJECT;
+      }
+      if (p.offsetParent === null) return NodeFilter.FILTER_REJECT;
       return node.nodeValue && node.nodeValue.trim() ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
     }
   });
@@ -1518,9 +1699,14 @@ function highlightInElement(root, query) {
     }
   }
 }
-function updateSearchCount() {
+function updateSearchCount(hasQuery) {
   const el = document.getElementById('search-count');
-  el.textContent = searchHits.length ? `${searchIdx + 1}/${searchHits.length}` : (searchIdx === -1 ? '' : '0/0');
+  const prevBtn = document.getElementById('search-prev');
+  const nextBtn = document.getElementById('search-next');
+  const hasHits = searchHits.length > 0;
+  el.textContent = hasHits ? `${searchIdx + 1}/${searchHits.length}` : (hasQuery ? '0/0' : '');
+  if (prevBtn) prevBtn.disabled = !hasHits;
+  if (nextBtn) nextBtn.disabled = !hasHits;
 }
 function showCurrentHit() {
   document.querySelectorAll('mark.search-hit.current').forEach(m => m.classList.remove('current'));
@@ -1531,24 +1717,25 @@ function showCurrentHit() {
 }
 function doSearch(query) {
   clearSearchMarks();
-  if (query && query.trim()) {
-    highlightInElement(activePanel(), query.trim());
+  const q = (query || '').trim();
+  if (q) {
+    for (const root of activeSearchRoots()) highlightInElement(root, q);
     searchIdx = searchHits.length ? 0 : -1;
   }
   showCurrentHit();
-  updateSearchCount();
+  updateSearchCount(!!q);
 }
 function nextHit() {
   if (!searchHits.length) return;
   searchIdx = (searchIdx + 1) % searchHits.length;
   showCurrentHit();
-  updateSearchCount();
+  updateSearchCount(true);
 }
 function prevHit() {
   if (!searchHits.length) return;
   searchIdx = (searchIdx - 1 + searchHits.length) % searchHits.length;
   showCurrentHit();
-  updateSearchCount();
+  updateSearchCount(true);
 }
 document.getElementById('search-input').addEventListener('input', e => {
   clearTimeout(searchTimer);
@@ -1581,7 +1768,7 @@ const logFill = document.getElementById('log-progress-fill');
 const logElapsed = document.getElementById('log-elapsed');
 const logStaleness = document.getElementById('log-staleness');
 document.getElementById('log-btn').addEventListener('click', async () => {
-  logModal.classList.remove('hidden');
+  openModal(logModal, { focus: '#log-close-btn', onEsc: closeLog });
   logFailCount = 0;
   await refreshLog();
   scheduleLog();
@@ -1589,7 +1776,7 @@ document.getElementById('log-btn').addEventListener('click', async () => {
 document.getElementById('log-close-btn').addEventListener('click', closeLog);
 logModal.addEventListener('click', e => { if (e.target === logModal) closeLog(); });
 function closeLog() {
-  logModal.classList.add('hidden');
+  closeModal(logModal);
   stopLogPoll();
 }
 function stopLogPoll() {
@@ -1681,38 +1868,65 @@ async function refreshLog() {
   }
 }
 
-// B4: 从历史打开一个"处理中"的会议时，详情页只 load() 一次，看到的是空/半成品且
-// 没有"还会更新"的提示。这里按间隔轮询状态，到终态自动整页刷新。
+// B4 / P1-05 / P0-11: 轮询处理中会议状态；若用户在编辑草稿时不强行 reload，改用非破坏性刷新横幅
 const STATUS_POLL_MS = 2500;
 let statusTimer = null;
-// isProcessingStatus / PROCESSING_STATUSES 见 common.js（§7 收敛）
+let statusPollFails = 0;
 let liveMinutesDraft = false;
+
+const liveDraftRefreshBtn = document.getElementById('live-draft-refresh');
+if (liveDraftRefreshBtn) {
+  liveDraftRefreshBtn.addEventListener('click', async () => {
+    if (await confirmLeaveIfDirty()) location.reload();
+  });
+}
 
 function updateLiveDraftBanner() {
   const banner = document.getElementById('live-draft-banner');
   const txt = document.getElementById('live-draft-text');
   if (!banner || !txt) return;
-  const show = !!(liveMinutesDraft && (currentSummaryJson || currentSummary) && isProcessingStatus(currentStatus));
+  if (pendingReloadAfterEdit) {
+    banner.classList.remove('hidden', 'is-warn');
+    txt.textContent = '终版纪要已生成！请先保存或取消当前编辑，再点击右侧按钮刷新查看。';
+    if (liveDraftRefreshBtn) liveDraftRefreshBtn.classList.remove('hidden');
+    return;
+  }
+  const show = !!(liveMinutesDraft && hasSummaryContent());
   banner.classList.toggle('hidden', !show);
+  if (liveDraftRefreshBtn) liveDraftRefreshBtn.classList.add('hidden');
   if (!show) return;
-  const stageMap = {
-    asr_running: '后台正在离线二次精转（说话人分离），完成后将自动生成终版纪要…',
-    llm_polishing: '后台正在润色逐字稿与切分议题时间轴，完成后自动更新为终版纪要…',
-    llm_summarizing: '后台正在生成终版会议纪要，马上自动刷新…',
-    llm_topics: '终版纪要已就绪，正在完善议题时间轴…',
-  };
-  txt.textContent = '当前展示会中实时纪要（初版）· ' + (stageMap[currentStatus] || '后台正在自动生成终版纪要…');
+  const isProc = isProcessingStatus(currentStatus);
+  banner.classList.toggle('is-warn', !isProc);
+  if (isProc) {
+    const stageMap = {
+      asr_running: '后台正在离线二次精转（说话人分离），完成后将自动生成终版纪要…',
+      llm_polishing: '后台正在润色逐字稿与切分议题时间轴，完成后自动更新为终版纪要…',
+      llm_summarizing: '后台正在生成终版会议纪要，马上自动刷新…',
+      llm_topics: '终版纪要已就绪，正在完善议题时间轴…',
+    };
+    txt.textContent = '当前展示会中实时纪要（初版）· ' + (stageMap[currentStatus] || '后台正在自动生成终版纪要…');
+  } else if (currentStatus === 'error') {
+    txt.textContent = '当前展示会中实时纪要（初版）· 后台终版整理出错，可在右上角「··· → 开始整理 / 恢复任务」重试。';
+  } else {
+    txt.textContent = '当前展示会中实时纪要（初版）· 如需终版润色纪要，可在右上角「··· → 开始整理」重新生成。';
+  }
 }
 
 function pollStatusIfProcessing() {
   if (statusTimer) clearTimeout(statusTimer);
   updateLiveDraftBanner();
   if (!isProcessingStatus(currentStatus)) return;
+  const delay = statusPollFails > 0 ? Math.min(STATUS_POLL_MS * (2 ** statusPollFails), 20000) : STATUS_POLL_MS;
   statusTimer = setTimeout(async () => {
     statusTimer = null;
     try {
       const r = await fetch(`/api/meetings/${meetingId}`);
-      if (!r.ok) return;
+      if (!r.ok) {
+        statusPollFails = Math.min(statusPollFails + 1, 5);
+        pollStatusIfProcessing();
+        return;
+      }
+      statusPollFails = 0;
       const data = await r.json();
       const st = (data.meta || {}).status;
       liveMinutesDraft = !!(data.meta && data.meta.live_minutes_draft);
@@ -1728,15 +1942,26 @@ function pollStatusIfProcessing() {
         updateLiveDraftBanner();
       }
       if (!isProcessingStatus(st)) {
+        if (editingTab) {
+          pendingReloadAfterEdit = true;
+          updateLiveDraftBanner();
+          return;
+        }
         location.reload();
         return;
       }
-    } catch (e) { /* 瞬态失败，下轮再试 */ }
+    } catch (e) {
+      statusPollFails = Math.min(statusPollFails + 1, 5);
+    }
     pollStatusIfProcessing();
-  }, STATUS_POLL_MS);
+  }, delay);
 }
 
 async function load() {
+  const bodyEl = document.getElementById('meeting-body');
+  if (bodyEl) bodyEl.setAttribute('aria-busy', 'true');
+  meetingLoaded = false;
+  updateCopyMinutesButtons();
   try {
     const r = await fetch(`/api/meetings/${meetingId}`);
     if (!r.ok) { await alertDialog('会议不存在'); location.href = '/'; return; }
@@ -1750,21 +1975,20 @@ async function load() {
     currentSummary = data.summary || '';
     currentSummaryJson = data.summary_json || null;
     meetingTemplate = meta.template || '';
-    // v0.7: 笔记与议题时间轴并行拉取（失败不阻塞主渲染）
-    try {
-      const [notesD, topicsD] = await Promise.all([
-        fetch(`/api/meetings/${meetingId}/notes`).then(r => r.json()),
-        fetch(`/api/meetings/${meetingId}/topics`).then(r => r.json()),
-      ]);
-      meetingNotes = notesD.notes || [];
-      currentTopics = (topicsD && Array.isArray(topicsD.segments) && topicsD.segments.length) ? topicsD : null;
-    } catch (e) { meetingNotes = []; currentTopics = null; }
-    rebuildNotesIndex();
-    try {
-      const td = await fetch('/api/settings/templates').then(r => r.json());
-      templates = td.templates || [];
-    } catch (e) { templates = []; }
+
+    // D10: 仅当会议存在音频文件时挂载 audio src，避免无音频会议触发 404
+    const hasAudio = !!(meta.audio_wav || meta.audio_file);
+    if (hasAudio) {
+      const targetSrc = `/api/meetings/${meetingId}/audio`;
+      if (!audioPlayer.getAttribute('src')) audioPlayer.src = targetSrc;
+      setAudioAvailable(true);
+    } else {
+      audioPlayer.removeAttribute('src');
+      setAudioAvailable(false);
+    }
+
     document.getElementById('m-title').textContent = meta.title;
+    document.getElementById('m-title').title = meta.title;
     document.getElementById('m-page-title').textContent = `${meta.title} · 伢记`;
     const durationStr = meta.duration_ms
       ? `${Math.floor(meta.duration_ms/60000)}分${Math.floor((meta.duration_ms%60000)/1000)}秒`
@@ -1783,6 +2007,7 @@ async function load() {
     }
     currentStatus = meta.status;
     liveMinutesDraft = !!meta.live_minutes_draft;
+    meetingLoaded = true;
     updateLiveDraftBanner();
     const retryBtn = document.getElementById('retry-btn');
     const processing = PROCESSING_STATUSES;
@@ -1792,9 +2017,40 @@ async function load() {
         : (meta.status === 'done' ? '重新整理' : '重试 LLM');
     }
     if (meta.status === 'error' || meta.live_refined === false) resumeBtn.classList.remove('hidden');
+    if (bodyEl) bodyEl.removeAttribute('aria-busy');
+    // D14: 主数据到达后立即渲染，不再被慢接口 /templates、/notes、/topics 阻塞首屏
     renderAll();
     pollStatusIfProcessing();
+
+    // 后台并行补齐笔记、议题与模板，互不阻塞首屏阅读与复制
+    Promise.allSettled([
+      fetch(`/api/meetings/${meetingId}/notes`).then(x => x.ok ? x.json() : null),
+      fetch(`/api/meetings/${meetingId}/topics`).then(x => x.ok ? x.json() : null),
+      fetch('/api/settings/templates').then(x => x.ok ? x.json() : null),
+    ]).then(([notesRes, topicsRes, tplRes]) => {
+      if (notesRes.status === 'fulfilled' && notesRes.value) {
+        meetingNotes = notesRes.value.notes || [];
+        rebuildNotesIndex();
+        renderRaw(document.getElementById('transcript'), allSentences, true);
+        _transcriptLines = document.querySelectorAll('#transcript .transcript-line');
+        applySpeakerFilterToTranscript();
+        renderNotesSection();
+        updateCopyMinutesButtons();
+      }
+      if (topicsRes.status === 'fulfilled' && topicsRes.value) {
+        const topicsD = topicsRes.value;
+        currentTopics = (topicsD && Array.isArray(topicsD.segments) && topicsD.segments.length) ? topicsD : null;
+        renderTopicTimeline();
+        if (editingTab !== 'summary') {
+          document.getElementById('summary-md').innerHTML = currentSummaryJson ? renderSummaryJson(currentSummaryJson) : renderMd(currentSummary);
+        }
+      }
+      if (tplRes.status === 'fulfilled' && tplRes.value) {
+        templates = tplRes.value.templates || [];
+      }
+    });
   } catch (e) {
+    if (bodyEl) bodyEl.removeAttribute('aria-busy');
     await alertDialog('加载失败: ' + e.message);
   }
 }

@@ -81,16 +81,21 @@ class FunASRStreamEngine(StreamEngine):
         self._last_punc_len = 0
         self._sentence_start_ms = 0
         self._closed = False
+        self._busy_acquired = False
         self._hotword_str: Optional[str] = None
 
     async def start(self, hotwords: Optional[list[str]], language: Optional[str]) -> None:
-        asr._stream_busy = True
-        asr.mark_stream_used()
+        asr.acquire_stream_busy()
+        self._busy_acquired = True
         if hotwords:
             # FunASR streaming expects space-separated characters.
             self._hotword_str = "\n".join(" ".join(list(w)) for w in hotwords)
         # 提前加载并预热首帧（MPS 首次编译 ~1s），避免用户开口后等待
-        await asyncio.to_thread(self._warmup)
+        try:
+            await asyncio.to_thread(self._warmup)
+        except Exception:
+            await self.close()
+            raise
 
     def _warmup(self):
         model = self._load_model()
@@ -198,20 +203,24 @@ class FunASRStreamEngine(StreamEngine):
             return
         base_ms = self._sentence_start_ms
         for s in locked:
-            if not any(s == ex["text"] for ex in self._sentences):
-                dur = max(len(s) * 220, 1000)  # rough ~220ms/char, at least 1s
-                self._sentences.append({
-                    "text": s,
-                    "start": base_ms,
-                    "end": base_ms + dur,
-                    "spk": 0,
-                })
-                base_ms += dur
-        # Drop locked text from the accumulation buffer.
+            if not s:
+                continue
+            dur = max(len(s) * 220, 1000)  # rough ~220ms/char, at least 1s
+            self._sentences.append({
+                "text": s,
+                "start": base_ms,
+                "end": base_ms + dur,
+                "spk": 0,
+            })
+            base_ms += dur
+        # Drop locked text from the accumulation buffer and reset punctuation watermark.
         last = locked[-1]
         idx = text.rfind(last)
         if idx >= 0:
             self._text_so_far = text[idx + len(last):].strip()
+        else:
+            self._text_so_far = ""
+        self._last_punc_len = len(self._text_so_far)
         self._sentence_start_ms = base_ms
 
     def _punctuate(self) -> None:
@@ -268,8 +277,11 @@ class FunASRStreamEngine(StreamEngine):
             result = await asyncio.to_thread(self._decode, block, is_final=True)
             text = result.get("text", "") or ""
             self._add_text(text)
-        # Flush cache with empty audio to get any trailing text.
-        await asyncio.to_thread(self._decode, b"", is_final=True)
+        else:
+            # Flush encoder/decoder lookahead even when audio landed on an exact chunk boundary.
+            result = await asyncio.to_thread(self._decode, b"\x00\x00" * 160, is_final=True)
+            text = result.get("text", "") or ""
+            self._add_text(text)
         await asyncio.to_thread(self._punctuate)
         self._append_sentences()
         if self._text_so_far:
@@ -282,6 +294,7 @@ class FunASRStreamEngine(StreamEngine):
                 "spk": 0,
             })
             self._text_so_far = ""
+            self._last_punc_len = 0
         self._update_partial()
         return self.snapshot()
 
@@ -304,8 +317,9 @@ class FunASRStreamEngine(StreamEngine):
         if self._closed:
             return
         self._closed = True
-        asr._stream_busy = False
-        asr.mark_stream_used()
+        if self._busy_acquired:
+            self._busy_acquired = False
+            asr.release_stream_busy()
 
 
 class SidecarStreamEngine(StreamEngine):
@@ -328,16 +342,18 @@ class SidecarStreamEngine(StreamEngine):
         self._ws = None
         self._reader_task = None
         self._closed = False
+        self._busy_acquired = False
 
     async def start(self, hotwords: Optional[list[str]], language: Optional[str]) -> None:
-        asr._stream_busy = True
-        asr.mark_stream_used()
+        asr.acquire_stream_busy()
+        self._busy_acquired = True
         import websockets
         try:
             self._ws = await websockets.connect(self.url, max_size=10 * 1024 * 1024)
         except Exception as e:
-            asr._stream_busy = False
-            asr.mark_stream_used()
+            if self._busy_acquired:
+                self._busy_acquired = False
+                asr.release_stream_busy()
             raise RuntimeError(f"无法连接到增强模式引擎（{self.url}）：{e}") from e
         await self._ws.send("START")
         # drain initial ack
@@ -439,8 +455,9 @@ class SidecarStreamEngine(StreamEngine):
                 await self._ws.close()
             except Exception:
                 pass
-        asr._stream_busy = False
-        asr.mark_stream_used()
+        if self._busy_acquired:
+            self._busy_acquired = False
+            asr.release_stream_busy()
 
 
 def load_hotwords() -> Optional[list[str]]:

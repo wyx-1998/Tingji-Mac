@@ -6,10 +6,10 @@
 >
 > **新增核心能力（伢记 · 桌面伴生版）**：
 > - **常驻桌面小组件 + 无壳原生主窗口**（`macos-widget/`，纯 Swift + AppKit / SwiftUI / WKWebView）：默认贴在 macOS 桌面壁纸层（与系统小组件同层、不挡工作窗），支持右键切换置顶、多屏断开自动归位、单实例保护与 `LaunchAgent` 开机自启；主窗口采用 `fullSizeContentView` 无壳透明融合顶栏，彻底告别浏览器套壳感
-> - **系统音频 + 麦克风原生双路内录**（基于 `ScreenCaptureKit` + `AVAudioEngine` 软限幅混音）：无需 BlackHole 虚拟声卡、不破坏蓝牙耳机与音量键，直接同步采集腾讯会议/飞书对方发言与自己麦克风，支持「双路 / 仅系统声 / 仅麦克风」切换与底部悬浮声波胶囊反馈
-> - **会中实时滚动纪要 + 同屏双区免切换**：开录约 20 秒起后台异步增量提炼结构化纪要（核心进展 / 核心要点 / 已定结论 / 待办事项 / 待确认问题），支持手动刷新与会中速记内联融入；窄栏伴生窗采用 **上纪要 + 下字幕同屏分栏（可拖动分割线调高并记住比例）**，宽屏自动切换左右双栏
+> - **系统音频 + 麦克风原生双路内录**（基于 `ScreenCaptureKit` + `AVAudioEngine` 软限幅混音）：无需 BlackHole 虚拟声卡、不破坏蓝牙耳机与音量键，直接同步采集腾讯会议/飞书对方发言与自己麦克风，支持「双路 / 仅系统声 / 仅麦克风」切换与标题行声波电平反馈
+> - **会中实时滚动纪要 + 同屏双区免切换**：开录约 20 秒起后台异步增量提炼结构化纪要（核心进展 / 核心要点 / 已定结论 / 待办事项 / 待确认问题），支持手动刷新与会中速记内联融入；窄栏伴生窗采用 **上纪要 + 下字幕同屏分栏（可拖动或键盘调整分割线并记住比例）**，宽屏自动切换左右双栏
 > - **会后无缝衔接 + 并发提速**：停录跳详情页瞬间展示会中初版纪要，后台离线二次精转（说话人分离）完成后自动衔接终版 LLM 整理；议题时间轴与润色/总结并行执行，API 模式下长会议分段开启 3 路并发
-> - **建筑发丝线 UI 规范 + 浅/深色自适应**：统一 40px 锁死单顶栏（防触控板回弹分离）、二级发丝线极简排版、次要工具收拢进右上角 `···` 菜单；首页支持历史会议实时检索；Apple Silicon MPS 实时流式预热与 WKWebView 16kHz 自动重采样
+> - **建筑发丝线 UI 规范 + 浅/深色自适应**：原生壳 30px / 浏览器 38px 锁死单顶栏（防触控板回弹分离）、二级发丝线极简排版、次要工具收拢进右上角 `···` 菜单；默认「复制纪要」严格仅含会议纪要（个人笔记走独立含笔记入口）；首页支持历史会议实时检索；Apple Silicon MPS 实时流式预热与 WKWebView 16kHz 自动重采样
 >
 > **一键编译安装 macOS 客户端（`伢记.app`）**：
 > ```bash
@@ -23,9 +23,9 @@
 >
 > ---
 >
-> 本地会议录音转写与纪要：把录音丢进去，自动得到原文、整理稿和会议纪要。数据全程留在你自己的电脑上。
+> 本地会议录音转写与纪要：录音与语音转写全程本地离线运行（FunASR）；AI 整理与纪要支持本地 Ollama（全离线）或按需配置在线 OpenAI 兼容 API。
 >
-> **English**: Tingji is a local, offline meeting transcription & minutes tool — drop in a recording and get the raw transcript, a cleaned-up version, and structured meeting minutes, with speaker diarization. Nothing leaves your machine. See [README.en.md](README.en.md).
+> **English**: Yaji Meeting (based on Tingji) runs audio recording & speech transcription 100% locally offline via FunASR; AI polishing & structured minutes can run either offline via local Ollama or via an optional OpenAI-compatible API. See [README.en.md](README.en.md).
 
 ![首页](docs/screenshot-home.png)
 
@@ -52,7 +52,7 @@
 - **历史会议管理**：给会议打标签 + 按标签筛选、对已处理完的会议改名、删除可选「移到回收站」或「完全删除」；回收站里可一键恢复或彻底删除
 - **纪要二次编辑**：整理版和会议总结都能手动修改再保存（总结支持四段结构化逐段编辑，也支持纯 markdown）
 - **卡死任务恢复**：服务重启导致任务卡住时，详情页点「恢复任务」一键续跑；也可装 cron 每小时自动巡检
-- **本地运行**：录音与结果都存在你自己的机器，不上传任何服务器
+- **本地离线转写**：录音、音频与 FunASR 语音识别全程本机离线运行，不上传录音文件；AI 纪要按用户配置走本地 Ollama 或在线 API
 
 
 ## 功能一览
@@ -90,8 +90,8 @@
 ## 快速开始
 
 ```bash
-git clone https://github.com/baigong-ai/Tingji.git
-cd Tingji
+git clone https://github.com/wyx-1998/yaji-meeting.git
+cd yaji-meeting
 cp config.yaml.example config.yaml
 cp .env.example .env          # api 模式时填入 LLM_API_KEY
 

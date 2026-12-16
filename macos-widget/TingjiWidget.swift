@@ -213,22 +213,25 @@ final class TingjiServiceManager: ObservableObject {
 
         Task { [weak self] in
             await Task.detached {
-                var pidsToKill: Set<Int32> = []
-                if let p = knownPid { pidsToKill.insert(p) }
-                if let filePid = Self.readPidFile(pidURL: pidURL) { pidsToKill.insert(filePid) }
-                if let listenPid = Self.findListeningTingjiPid(port: port) { pidsToKill.insert(listenPid) }
+                var candidates: Set<Int32> = []
+                if let p = knownPid { candidates.insert(p) }
+                if let filePid = Self.readPidFile(pidURL: pidURL) { candidates.insert(filePid) }
+                if let listenPid = Self.findListeningTingjiPid(port: port) { candidates.insert(listenPid) }
 
-                for pid in pidsToKill where pid > 1 {
+                // P0-14: 发送信号前严格校验进程命令行，杜绝旧 PID 被系统复用后误杀无关进程
+                let pidsToKill = candidates.filter { $0 > 1 && Self.isTingjiProcess(pid: $0) }
+
+                for pid in pidsToKill {
                     kill(pid, SIGTERM)
                 }
 
                 for _ in 0..<15 {
-                    let anyAlive = pidsToKill.contains { $0 > 1 && kill($0, 0) == 0 }
+                    let anyAlive = pidsToKill.contains { kill($0, 0) == 0 && Self.isTingjiProcess(pid: $0) }
                     if !anyAlive { break }
                     try? await Task.sleep(nanoseconds: 200_000_000)
                 }
 
-                for pid in pidsToKill where pid > 1 && kill(pid, 0) == 0 {
+                for pid in pidsToKill where kill(pid, 0) == 0 && Self.isTingjiProcess(pid: pid) {
                     kill(pid, SIGKILL)
                 }
 
@@ -267,7 +270,7 @@ final class TingjiServiceManager: ObservableObject {
 
     private func readRunningPid() -> Int32? {
         guard let pid = Self.readPidFile(pidURL: pidFileURL) else { return nil }
-        if pid > 1 && kill(pid, 0) == 0 {
+        if pid > 1 && kill(pid, 0) == 0 && Self.isTingjiProcess(pid: pid) {
             return pid
         }
         return nil
@@ -518,15 +521,15 @@ final class TingjiMainWindowController: NSObject, NSWindowDelegate, WKNavigation
         let targetFrame: NSRect
         switch mode {
         case .companion:
-            let w: CGFloat = 396
+            let w: CGFloat = min(396, max(360, vf.width - 24))
             let pad: CGFloat = 12
-            let h = max(560, vf.height - pad * 2)
+            let h = min(vf.height - pad * 2, max(520, vf.height - pad * 2))
             targetFrame = NSRect(x: vf.maxX - w - pad, y: vf.minY + pad, width: w, height: h)
             isPinned = true
             win.title = "伢记 · 会议伴生"
         case .full:
-            let w = min(1220, vf.width - 48)
-            let h = min(820, vf.height - 48)
+            let w = min(1220, max(360, vf.width - 48))
+            let h = min(820, max(520, vf.height - 48))
             targetFrame = NSRect(
                 x: vf.midX - w / 2,
                 y: vf.midY - h / 2,
@@ -572,6 +575,15 @@ final class TingjiMainWindowController: NSObject, NSWindowDelegate, WKNavigation
 
     func windowWillClose(_ notification: Notification) {
         audioCapturer.stop()
+    }
+
+    func windowDidResize(_ notification: Notification) {
+        guard let win = window else { return }
+        let inferred: MainWindowMode = (win.frame.width <= 520) ? .companion : .full
+        if inferred != layoutMode {
+            layoutMode = inferred
+            syncWindowStateToWeb()
+        }
     }
 
     private func ensureWindow() -> NSWindow {
@@ -683,18 +695,43 @@ final class TingjiMainWindowController: NSObject, NSWindowDelegate, WKNavigation
 
     // MARK: - WKScriptMessageHandler (原生音频采集 + 无壳窗口桥接)
 
+    private func isAllowedBridgeOrigin(_ frameInfo: WKFrameInfo) -> Bool {
+        guard frameInfo.isMainFrame else { return false }
+        let host = frameInfo.securityOrigin.host.lowercased()
+        let openHost = manager.endpoint.openHost.lowercased()
+        return host == "localhost" || host == "127.0.0.1" || host == openHost
+    }
+
+    private func jsStringLiteral(_ str: String) -> String {
+        if let data = try? JSONSerialization.data(withJSONObject: [str], options: []),
+           let json = String(data: data, encoding: .utf8),
+           json.count >= 2 {
+            // Strip surrounding [ and ] to get a valid JSON string literal
+            return String(json.dropFirst().dropLast())
+        }
+        let escaped = str
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\n", with: " ")
+        return "\"\(escaped)\""
+    }
+
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        // P0-15: 校验主框架与本机来源，禁止外部或子 frame 调用原生音频/窗口桥接
+        guard isAllowedBridgeOrigin(message.frameInfo) else { return }
         guard let body = message.body as? [String: Any],
               let action = body["action"] as? String else { return }
 
         if message.name == "tingjiWindow" {
             switch action {
             case "startDrag":
-                if let ev = NSApp.currentEvent {
+                // P1-12: 仅单击拖动窗口，避免抢占双击缩放
+                if let ev = NSApp.currentEvent, ev.type == .leftMouseDown, ev.clickCount == 1 {
                     window?.performDrag(with: ev)
                 }
             case "doubleClickTitlebar":
                 window?.performZoom(nil)
+                syncWindowStateToWeb()
             case "toggleMode":
                 toggleLayoutMode()
             case "togglePin":
@@ -712,6 +749,7 @@ final class TingjiMainWindowController: NSObject, NSWindowDelegate, WKNavigation
         if action == "start" {
             let modeStr = (body["mode"] as? String) ?? "both"
             let mode = CaptureMode(rawValue: modeStr) ?? .both
+            let attemptId = (body["attemptId"] as? Int) ?? 0
             audioCapturer.start(
                 mode: mode,
                 onChunk: { [weak self] data, sysPeak, micPeak in
@@ -720,19 +758,17 @@ final class TingjiMainWindowController: NSObject, NSWindowDelegate, WKNavigation
                     let mp = String(format: "%.3f", micPeak)
                     DispatchQueue.main.async {
                         self?.webView?.evaluateJavaScript(
-                            "window.__onNativeAudioChunk && window.__onNativeAudioChunk('\(b64)', \(sp), \(mp));",
+                            "window.__onNativeAudioChunk && window.__onNativeAudioChunk('\(b64)', \(sp), \(mp), \(attemptId));",
                             completionHandler: nil
                         )
                     }
                 },
                 onError: { [weak self] errMsg, needsPerm in
-                    let escaped = errMsg
-                        .replacingOccurrences(of: "\\", with: "\\\\")
-                        .replacingOccurrences(of: "'", with: "\\'")
-                        .replacingOccurrences(of: "\n", with: " ")
                     DispatchQueue.main.async {
-                        self?.webView?.evaluateJavaScript(
-                            "window.__onNativeAudioError && window.__onNativeAudioError('\(escaped)', \(needsPerm ? "true" : "false"));",
+                        guard let self = self else { return }
+                        let lit = self.jsStringLiteral(errMsg)
+                        self.webView?.evaluateJavaScript(
+                            "window.__onNativeAudioError && window.__onNativeAudioError(\(lit), \(needsPerm ? "true" : "false"), \(attemptId));",
                             completionHandler: nil
                         )
                     }
@@ -740,7 +776,7 @@ final class TingjiMainWindowController: NSObject, NSWindowDelegate, WKNavigation
                 onStarted: { [weak self] in
                     DispatchQueue.main.async {
                         self?.webView?.evaluateJavaScript(
-                            "window.__onNativeAudioStarted && window.__onNativeAudioStarted('\(mode.rawValue)');",
+                            "window.__onNativeAudioStarted && window.__onNativeAudioStarted('\(mode.rawValue)', \(attemptId));",
                             completionHandler: nil
                         )
                     }
@@ -1657,7 +1693,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc private func menuToggleAutoStart() {
-        LaunchAgentManager.setEnabled(!LaunchAgentManager.isEnabled)
+        let target = !LaunchAgentManager.isEnabled
+        let ok = LaunchAgentManager.setEnabled(target)
+        if !ok {
+            let alert = NSAlert()
+            alert.messageText = "开机自启设置失败"
+            alert.informativeText = "无法写入 \(LaunchAgentManager.plistURL.path)，请检查目录权限后重试。"
+            alert.addButton(withTitle: "好")
+            alert.runModal()
+        }
         refreshWidgetContent()
         rebuildMenu()
     }

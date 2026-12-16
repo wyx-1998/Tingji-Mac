@@ -503,3 +503,83 @@ def test_generate_topics_failure_keeps_status(data_dir, monkeypatch):
     asyncio.run(tasks.generate_topics(mid, cfg=None, task_id=tid))
     assert storage.get_meeting(mid)["meta"]["status"] == "done"
     assert tasks.get_progress(tid)["status"] == "error"
+
+
+def test_p0_08_stale_retry_llm_cannot_clobber_newer_done(data_dir, monkeypatch):
+    """P0-08: 旧整理任务晚失败时，绝不能把新任务的 done 覆写回 error。"""
+    mid = _meeting_with_raw(data_dir, "race-llm")
+    t1 = tasks.register_task(mid)["task_id"]
+    t2 = tasks.register_task(mid)["task_id"]
+
+    async def fake_polish(task_id, meeting_id, cfg):
+        if task_id == t1:
+            # 模拟 t2 在 t1 跑 polish 期间接管并完成
+            tasks.claim_meeting_task(meeting_id, t2)
+            storage.update_meta(meeting_id, status="done", error=None)
+            raise RuntimeError("stale timeout")
+
+    monkeypatch.setattr(tasks, "_run_polish", fake_polish)
+    monkeypatch.setattr(tasks, "_run_summarize", mock.AsyncMock())
+    monkeypatch.setattr(tasks, "_run_topics", mock.AsyncMock())
+    asyncio.run(tasks.retry_llm(mid, cfg=None, task_id=t1))
+    meta = storage.get_meeting(mid)["meta"]
+    assert meta["status"] == "done"
+    assert meta["error"] is None
+
+
+def test_p0_09_parallel_topics_does_not_overwrite_midflight_manual_edit(data_dir, monkeypatch):
+    """P0-09: 议题生成期间用户手动保存后，自动结果落盘前复查 manual，不覆盖用户版本。"""
+    mid = _meeting_with_raw(data_dir, "manual-midflight")
+
+    def slow_segment(sentences, cfg, on_log=None):
+        storage.save_topics(mid, {
+            "segments": [{"topic": "用户手动议题", "start": 0, "end": 1, "phase": "结论"}],
+            "manual": True,
+        })
+        return [{"topic": "自动覆盖议题", "start": 0, "end": 1, "phase": "讨论"}]
+
+    monkeypatch.setattr(tasks.llm, "segment_topics", slow_segment)
+    tid = tasks.register_task(mid)["task_id"]
+    asyncio.run(tasks._run_topics(tid, mid, cfg=mock.Mock()))
+    saved = storage.load_topics(mid)
+    assert saved["manual"] is True
+    assert saved["segments"][0]["topic"] == "用户手动议题"
+
+
+def test_p0_09_generate_topics_preserves_error_status_and_message(data_dir, monkeypatch):
+    """P0-09: 对 status=error 的会议单独生成议题，不得误改回 done 或清空 error。"""
+    mid = _meeting_with_raw(data_dir, "keep-err")
+    storage.update_meta(mid, status="error", error="上次总结超时")
+    monkeypatch.setattr(tasks, "_run_topics", mock.AsyncMock())
+    asyncio.run(tasks.generate_topics(mid, cfg=None))
+    meta = storage.get_meeting(mid)["meta"]
+    assert meta["status"] == "error"
+    assert meta["error"] == "上次总结超时"
+
+
+def test_p0_10_refine_live_empty_result_preserves_streaming_fallback(data_dir, monkeypatch):
+    """P0-10: 离线二次识别意外返回空句时，保留非空实时流式兜底稿。"""
+    mid = storage.create_live_meeting("keep-fallback")
+    storage.save_live_audio(mid, b"\x00\x00" * 1600, 16000)
+    storage.save_raw(mid, {
+        "text": "实时兜底句子",
+        "sentences": [{"text": "实时兜底句子", "start": 0, "end": 1000, "spk": 0}],
+        "spk_count": 0,
+    })
+    monkeypatch.setattr(tasks.asr, "transcribe", lambda *a, **kw: {"text": "", "sentences": [], "spk_count": 0})
+    asyncio.run(tasks._refine_live(mid, "audio_live.wav", 1000, cfg=SimpleNamespace(asr=None), task_id=None))
+    raw = storage.get_meeting(mid)["raw"]
+    assert len(raw["sentences"]) == 1
+    assert raw["sentences"][0]["text"] == "实时兜底句子"
+
+
+def test_p0_07_empty_live_minutes_returns_none(monkeypatch):
+    """P0-07: LLM 返回空 {} 时 update_live_minutes 返回 None，避免空草稿推进游标。"""
+    monkeypatch.setattr(tasks.llm, "_chat_retry", lambda *a, **kw: "{}")
+    res = tasks.llm.update_live_minutes(
+        None,
+        [{"text": "今天评审方案", "start": 0}],
+        [],
+        SimpleNamespace(mode="api", model="m"),
+    )
+    assert res is None

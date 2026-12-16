@@ -825,7 +825,13 @@ async def export(
 async def retry_llm(meeting_id: str, background_tasks: BackgroundTasks):
     if storage.get_meeting(meeting_id) is None:
         raise HTTPException(404)
+    active = tasks.get_active_task(
+        meeting_id, {"llm_polishing", "llm_summarizing", "llm_topics"}
+    )
+    if active is not None:
+        return {"task_id": active["task_id"], "reused": True}
     state = tasks.register_task(meeting_id)
+    tasks.update(state["task_id"], status="llm_polishing", step="准备整理")
     background_tasks.add_task(tasks.retry_llm, meeting_id, config, state["task_id"])
     return {"task_id": state["task_id"]}
 
@@ -837,7 +843,13 @@ def _start_retry_llm(background_tasks: BackgroundTasks, meeting_id: str) -> str:
     the whole multi-minute polish+summarize and left meta stuck in
     llm_polishing/llm_summarizing.
     """
+    active = tasks.get_active_task(
+        meeting_id, {"llm_polishing", "llm_summarizing", "llm_topics"}
+    )
+    if active is not None:
+        return active["task_id"]
     state = tasks.register_task(meeting_id)
+    tasks.update(state["task_id"], status="llm_polishing", step="准备整理")
     background_tasks.add_task(tasks.retry_llm, meeting_id, config, state["task_id"])
     return state["task_id"]
 
@@ -1147,6 +1159,8 @@ async def set_templates(payload: dict):
 async def delete_meeting(meeting_id: str, keep: bool = False):
     if storage.get_meeting(meeting_id) is None:
         raise HTTPException(404)
+    if meeting_id in _live_sessions:
+        raise HTTPException(409, "该会议正在实时记录中，请先结束记录再删除")
     if keep:
         moved = storage.move_to_trash(meeting_id)
         return {"ok": True, "trashed": True, "trash_path": str(moved)}
@@ -1199,7 +1213,7 @@ async def edit_summary(meeting_id: str, payload: dict):
     if isinstance(sj, dict):
         # 与 LLM 输出同一条规范化路径：字符串条目与 {text, ts} 对象都合法
         cleaned = llm.clean_summary_json(sj)
-        if not any([cleaned["summary"], cleaned["decisions"], cleaned["action_items"], cleaned["open_questions"]]):
+        if not llm.has_summary_content(cleaned):
             raise HTTPException(400, "总结内容不能为空")
         storage.save_summary_json(meeting_id, cleaned)
         storage.save_summary(meeting_id, llm.summary_to_md(cleaned))
@@ -1498,6 +1512,26 @@ async def live_start(payload: dict):
 _LIVE_GRACE_S = 600          # 重连宽限期：超时未重连自动落盘收尾
 _LIVE_PAD_CAP_S = 600        # 断线空档补静音上限（时间轴对齐用）
 _live_sessions: dict[str, dict] = {}
+_live_session_locks: dict[str, asyncio.Lock] = {}
+
+
+def _get_live_lock(meeting_id: str) -> asyncio.Lock:
+    lk = _live_session_locks.get(meeting_id)
+    if lk is None:
+        lk = asyncio.Lock()
+        _live_session_locks[meeting_id] = lk
+    return lk
+
+
+def _notes_signature(notes: list[dict]) -> tuple:
+    return tuple((n.get("id"), n.get("updated_at"), n.get("text")) for n in (notes or []))
+
+
+def _cancel_minutes_task(sess: dict) -> None:
+    mt = sess.get("minutes_task")
+    if mt is not None and not mt.done():
+        mt.cancel()
+    sess["minutes_task"] = None
 
 
 async def _live_grace_finalize(meeting_id: str) -> None:
@@ -1506,22 +1540,32 @@ async def _live_grace_finalize(meeting_id: str) -> None:
         await asyncio.sleep(_LIVE_GRACE_S)
     except asyncio.CancelledError:
         return  # 宽限期内已重连
-    sess = _live_sessions.pop(meeting_id, None)
-    if sess is None:
-        return
-    sess["closed"] = True
-    engine = sess["engine"]
-    tid = sess["task_id"]
+    async with _get_live_lock(meeting_id):
+        sess = _live_sessions.get(meeting_id)
+        if sess is None or sess.get("closed"):
+            return
+        sess["closed"] = True
+        _cancel_minutes_task(sess)
+        engine = sess["engine"]
+        tid = sess["task_id"]
     tasks.append_log(meeting_id, "warn", "重连超时，已保存已录制内容；断线期间的内容未录制")
     try:
-        snap = engine.snapshot()
+        try:
+            snap = await asyncio.wait_for(engine.finalize(), timeout=10.0)
+        except Exception as fe:
+            log.warning("grace finalize flush fallback to snapshot: %s", fe)
+            snap = engine.snapshot()
         await tasks.finalize_live(meeting_id, stream.result_to_dict(snap),
                                   engine.pcm_bytes(), stream.SAMPLE_RATE, config,
                                   task_id=tid)
     except Exception as e:
         log.warning("grace finalize failed: %s", e)
+        storage.update_meta(meeting_id, status="error", error=str(e))
         tasks.update(tid, status="error", error=str(e), step="保存失败")
     finally:
+        async with _get_live_lock(meeting_id):
+            if _live_sessions.get(meeting_id) is sess:
+                _live_sessions.pop(meeting_id, None)
         try:
             await engine.close()
         except Exception:
@@ -1530,6 +1574,16 @@ async def _live_grace_finalize(meeting_id: str) -> None:
 
 @app.websocket("/ws/realtime/{meeting_id}")
 async def realtime_ws(ws: WebSocket, meeting_id: str):
+    # P0-15: WebSocket 不经过 @app.middleware("http")，启用 lan_token 时显式鉴权
+    if getattr(config.server, "lan_token", False) if config else False:
+        host = ws.client.host if ws.client else ""
+        if not _is_loopback(host):
+            tok = _lan_token()
+            provided = ws.headers.get("x-tingji-token") or ws.query_params.get("token")
+            if tok and provided != tok:
+                await ws.close(code=4401)
+                return
+
     data = storage.get_meeting(meeting_id)
     if data is None:
         await ws.close(code=4404)
@@ -1549,80 +1603,91 @@ async def realtime_ws(ws: WebSocket, meeting_id: str):
     sess = _live_sessions.get(meeting_id)
     if sess is not None and sess.get("grace_task") is None:
         # 断线检测有滞后（心跳超时 + 积压音频解码）：客户端重连可能比服务端
-        # 发现断线更早。给旧连接最多 10s 转入暂存态；真的是两个实时页同时开
-        # 着也只是多等几秒再拒绝，不影响正确性。
+        # 发现断线更早。给旧连接最多 10s 转入暂存态或完成收尾；真的是两个实时
+        # 页同时开着也只是多等几秒再拒绝，不影响正确性。
         for _ in range(200):
             await asyncio.sleep(0.05)
             if sess.get("grace_task") is not None or _live_sessions.get(meeting_id) is not sess:
                 break
+
+    need_start_engine = False
+    async with _get_live_lock(meeting_id):
         sess = _live_sessions.get(meeting_id)
-    if sess is not None and sess.get("grace_task") is not None:
-        # 宽限期内重连：复用同一个引擎，无缝续录。
-        sess["grace_task"].cancel()
-        sess["grace_task"] = None
-        engine = sess["engine"]
-        live_task_id = sess["task_id"]
-        seen = sess["seen"]
-        # 断线空档补静音，离线二次识别的时间轴才和现实时间对齐。
-        # 基准用 disconnect_at（服务端发现断线的时刻）而不是 last_feed_at：
-        # 后者会被积压解码的排空拖到断线之后，导致系统性少补。
-        gap_s = time.time() - (sess.get("disconnect_at") or sess["last_feed_at"])
-        if gap_s > 3:
-            engine.pad_silence(int(min(gap_s, _LIVE_PAD_CAP_S) * stream.SAMPLE_RATE))
-        snap = engine.snapshot()
-        sess["send"] = _send
-        await _send({
-            "type": "resumed",
-            "sentences": snap.sentences,
-            "duration_ms": snap.duration_ms,
-            "live_minutes": sess.get("live_minutes"),
-            "minutes_version": sess.get("minutes_version", 0),
-            "minutes_updated_at": sess.get("minutes_updated_at", ""),
-        })
-        tasks.append_log(meeting_id, "info", f"实时连接已恢复，继续记录（中断约 {gap_s:.0f}s）")
-    elif sess is not None:
-        # 已有活跃连接在录这场会（多半是两个实时页都开着），拒绝第二个。
-        await _send({"type": "error", "message": "该会议正在记录中（另一个实时页持有连接）"})
-        await ws.close()
-        return
-    else:
-        status = (data.get("meta") or {}).get("status")
-        if status != "live_recording":
-            # 会话已收尾（重连来晚了/手动重复进入）：告诉客户端已结束，
-            # 前端据此跳详情页，而不是误以为还在录。
-            await _send({"type": "final", "meeting_id": meeting_id, "sentences": []})
+        if sess is not None and sess.get("grace_task") is not None and not sess.get("closed"):
+            # 宽限期内重连：复用同一个引擎，无缝续录。
+            sess["grace_task"].cancel()
+            sess["grace_task"] = None
+            engine = sess["engine"]
+            live_task_id = sess["task_id"]
+            seen = sess["seen"]
+            gap_s = time.time() - (sess.get("disconnect_at") or sess["last_feed_at"])
+            if gap_s > 3:
+                engine.pad_silence(int(min(gap_s, _LIVE_PAD_CAP_S) * stream.SAMPLE_RATE))
+            snap = engine.snapshot()
+            sess["send"] = _send
+            resumed_payload = {
+                "type": "resumed",
+                "sentences": snap.sentences,
+                "duration_ms": snap.duration_ms,
+                "live_minutes": sess.get("live_minutes"),
+                "minutes_version": sess.get("minutes_version", 0),
+                "minutes_updated_at": sess.get("minutes_updated_at", ""),
+            }
+            resumed_gap_s = gap_s
+        elif sess is not None:
+            # 已有活跃连接（或正在收尾）持有该会议，拒绝第二个，防止覆盖录音。
+            await _send({"type": "error", "message": "该会议正在记录中（另一个实时页持有连接）"})
             await ws.close()
             return
-        engine = stream.make_engine(config)
-        storage.update_meta(meeting_id, status="live_recording")
-        tasks.append_log(meeting_id, "info", "实时记录开始")
-        seen = 0
-        # Register a task for the live session: the detail-page log/progress can
-        # attach to it, and resume's already-running check recognizes the meeting
-        # so the hourly cron won't mistake a healthy recording for a stale one.
-        live_task_id = tasks.register_task(meeting_id)["task_id"]
-        tasks.update(live_task_id, status="live_recording", step="实时记录中")
-        now_ts = time.time()
-        sess = {
-            "engine": engine,
-            "task_id": live_task_id,
-            "seen": 0,
-            "started_at": now_ts,
-            "last_feed_at": now_ts,
-            "grace_task": None,
-            "send": _send,
-            "closed": False,
-            "live_minutes": None,
-            "minutes_idx": 0,
-            "minutes_last_at": 0.0,
-            "minutes_in_flight": False,
-            "minutes_version": 0,
-            "minutes_updated_at": "",
-        }
-        _live_sessions[meeting_id] = sess
-        await _send({"type": "status", "message": "正在预热本地实时语音引擎（约 2 秒）…"})
-        await engine.start(stream.load_hotwords(), config.asr.stream_language or None)
-        await _send({"type": "ready"})
+        else:
+            # P0-01: 等待旧会话退出后必须在锁内重读最新 meta.status！
+            # 若旧会话刚落盘收尾，status 已变为 asr_done/done，绝不能再开新引擎覆写 WAV。
+            fresh_data = storage.get_meeting(meeting_id)
+            if fresh_data is None:
+                await _send({"type": "error", "message": "会议不存在"})
+                await ws.close()
+                return
+            status = (fresh_data.get("meta") or {}).get("status")
+            if status != "live_recording":
+                final_sents = ((fresh_data.get("raw") or {}).get("sentences")) or []
+                await _send({"type": "final", "meeting_id": meeting_id, "sentences": final_sents})
+                await ws.close()
+                return
+            engine = stream.make_engine(config)
+            storage.update_meta(meeting_id, status="live_recording")
+            tasks.append_log(meeting_id, "info", "实时记录开始")
+            seen = 0
+            live_task_id = tasks.register_task(meeting_id)["task_id"]
+            tasks.update(live_task_id, status="live_recording", step="实时记录中")
+            now_ts = time.time()
+            sess = {
+                "engine": engine,
+                "task_id": live_task_id,
+                "seen": 0,
+                "started_at": now_ts,
+                "last_feed_at": now_ts,
+                "grace_task": None,
+                "send": _send,
+                "closed": False,
+                "live_minutes": None,
+                "minutes_idx": 0,
+                "minutes_last_at": 0.0,
+                "minutes_last_attempt_at": 0.0,
+                "minutes_fail_count": 0,
+                "minutes_in_flight": False,
+                "minutes_pending_force": False,
+                "minutes_task": None,
+                "minutes_notes_sig": (),
+                "minutes_version": 0,
+                "minutes_updated_at": "",
+            }
+            _live_sessions[meeting_id] = sess
+            need_start_engine = True
+            resumed_payload = None
+
+    if resumed_payload is not None:
+        await _send(resumed_payload)
+        tasks.append_log(meeting_id, "info", f"实时连接已恢复，继续记录（中断约 {resumed_gap_s:.0f}s）")
 
     async def _send_sess(obj: dict):
         fn = sess.get("send")
@@ -1630,9 +1695,16 @@ async def realtime_ws(ws: WebSocket, meeting_id: str):
             await fn(obj)
 
     def _schedule_live_minutes(all_sentences: list[dict], force: bool = False) -> None:
-        if config is None or sess.get("closed") or sess.get("minutes_in_flight"):
+        if config is None or sess.get("closed"):
+            return
+        if sess.get("minutes_in_flight"):
+            if force:
+                sess["minutes_pending_force"] = True
             return
         total = len(all_sentences)
+        notes = storage.load_notes(meeting_id)
+        notes_sig = _notes_signature(notes)
+        notes_changed = notes_sig != sess.get("minutes_notes_sig")
         if total == 0:
             if force:
                 asyncio.create_task(_send_sess({
@@ -1643,11 +1715,16 @@ async def realtime_ws(ws: WebSocket, meeting_id: str):
             return
         idx = sess.get("minutes_idx", 0)
         new_sents = all_sentences[idx:]
+        now_t = time.time()
         if not force:
             if not new_sents:
                 return
+            fail_count = sess.get("minutes_fail_count", 0)
+            if fail_count > 0:
+                backoff_s = min(30 * (2 ** (fail_count - 1)), 180)
+                if (now_t - sess.get("minutes_last_attempt_at", 0.0)) < backoff_s:
+                    return
             new_chars = sum(len(str(s.get("text") or "").strip()) for s in new_sents)
-            now_t = time.time()
             has_prev = sess.get("live_minutes") is not None
             if not has_prev:
                 # 首次出稿：满 20s 且累计 ≥80 字，或累计 ≥160 字即快速生成第一版
@@ -1657,7 +1734,7 @@ async def realtime_ws(ws: WebSocket, meeting_id: str):
                 ready = (new_chars >= 100 and (now_t - sess.get("minutes_last_at", 0.0)) >= 35) or new_chars >= 260
             if not ready:
                 return
-        elif not new_sents and sess.get("live_minutes") is not None:
+        elif not new_sents and not notes_changed and sess.get("live_minutes") is not None:
             asyncio.create_task(_send_sess({
                 "type": "live_minutes_status",
                 "status": "ready",
@@ -1666,15 +1743,17 @@ async def realtime_ws(ws: WebSocket, meeting_id: str):
             return
 
         sess["minutes_in_flight"] = True
+        sess["minutes_last_attempt_at"] = now_t
         prev_snap = sess.get("live_minutes")
         sents_copy = [dict(s) for s in new_sents]
         end_idx = total
+        notes_copy = list(notes)
+        notes_sig_snap = notes_sig
 
         async def _worker():
             try:
                 await _send_sess({"type": "live_minutes_status", "status": "updating", "message": "正在提炼实时纪要…"})
                 loop = asyncio.get_running_loop()
-                notes = storage.load_notes(meeting_id)
                 cur_meta = (storage.get_meeting(meeting_id) or {}).get("meta") or {}
                 title = cur_meta.get("title") or "实时会议"
                 updated = await loop.run_in_executor(
@@ -1682,23 +1761,25 @@ async def realtime_ws(ws: WebSocket, meeting_id: str):
                     llm.update_live_minutes,
                     prev_snap,
                     sents_copy,
-                    notes,
+                    notes_copy,
                     config.llm,
                     title,
                     lambda lvl, msg: tasks.append_log(meeting_id, lvl, msg),
                 )
                 if sess.get("closed"):
                     return
-                if updated:
-                    sess["live_minutes"] = updated
-                    sess["minutes_idx"] = end_idx
-                    sess["minutes_last_at"] = time.time()
-                    sess["minutes_version"] = sess.get("minutes_version", 0) + 1
-                    sess["minutes_updated_at"] = datetime.now().strftime("%H:%M:%S")
-                    # 实时落盘初版纪要：停录跳详情页瞬间可见，异常中断也不丢
+                if llm.has_summary_content(updated):
+                    # P0-07: 先落盘成功再推进游标与版本，写盘失败不吃字
                     storage.save_summary_json(meeting_id, updated)
                     storage.save_summary(meeting_id, llm.summary_to_md(updated))
                     storage.update_meta(meeting_id, live_minutes_draft=True)
+                    sess["live_minutes"] = updated
+                    sess["minutes_idx"] = end_idx
+                    sess["minutes_notes_sig"] = notes_sig_snap
+                    sess["minutes_last_at"] = time.time()
+                    sess["minutes_fail_count"] = 0
+                    sess["minutes_version"] = sess.get("minutes_version", 0) + 1
+                    sess["minutes_updated_at"] = datetime.now().strftime("%H:%M:%S")
                     await _send_sess({
                         "type": "live_minutes",
                         "data": updated,
@@ -1708,7 +1789,10 @@ async def realtime_ws(ws: WebSocket, meeting_id: str):
                     })
                 else:
                     await _send_sess({"type": "live_minutes_status", "status": "idle", "message": "本轮无可提炼要点"})
+            except asyncio.CancelledError:
+                return
             except Exception as e:
+                sess["minutes_fail_count"] = sess.get("minutes_fail_count", 0) + 1
                 log.warning("live minutes update failed: %s", e)
                 if not sess.get("closed"):
                     await _send_sess({
@@ -1718,11 +1802,19 @@ async def realtime_ws(ws: WebSocket, meeting_id: str):
                     })
             finally:
                 sess["minutes_in_flight"] = False
+                sess["minutes_task"] = None
+                if sess.pop("minutes_pending_force", False) and not sess.get("closed"):
+                    _schedule_live_minutes(engine.snapshot().sentences, force=True)
 
-        asyncio.create_task(_worker())
+        sess["minutes_task"] = asyncio.create_task(_worker())
 
     parked = False
     try:
+        if need_start_engine:
+            await _send({"type": "status", "message": "正在预热本地实时语音引擎（约 2 秒）…"})
+            await engine.start(stream.load_hotwords(), config.asr.stream_language or None)
+            await _send({"type": "ready"})
+
         while True:
             msg = await ws.receive()
             if msg["type"] == "websocket.disconnect":
@@ -1744,16 +1836,18 @@ async def realtime_ws(ws: WebSocket, meeting_id: str):
             result = await engine.feed(chunk)
             sess["last_feed_at"] = time.time()
             asr.mark_stream_used()
+            # P1-06: 先发确定句再发尾部 partial，避免新句清空同帧最新未确认尾字
+            for s in result.sentences[seen:]:
+                await _send({"type": "sentence", **s})
             if result.partial:
                 await _send({"type": "partial", "text": result.partial,
                              "start_ms": result.partial_start_ms})
-            for s in result.sentences[seen:]:
-                await _send({"type": "sentence", **s})
             seen = len(result.sentences)
             sess["seen"] = seen
             _schedule_live_minutes(result.sentences, force=False)
 
         sess["closed"] = True
+        _cancel_minutes_task(sess)
         final = await engine.finalize()
         await tasks.finalize_live(meeting_id, stream.result_to_dict(final),
                                   engine.pcm_bytes(), stream.SAMPLE_RATE, config,
@@ -1771,16 +1865,25 @@ async def realtime_ws(ws: WebSocket, meeting_id: str):
         sess["grace_task"] = asyncio.create_task(_live_grace_finalize(meeting_id))
     except Exception as e:
         log.exception("realtime ws error")
-        _live_sessions.pop(meeting_id, None)
+        sess["closed"] = True
+        _cancel_minutes_task(sess)
         storage.update_meta(meeting_id, status="error", error=str(e))
         tasks.update(live_task_id, status="error", error=str(e), step="失败")
         await _send({"type": "error", "message": str(e)})
+        try:
+            await ws.close()
+        except Exception:
+            pass
     finally:
         if not parked:
+            sess["closed"] = True
+            _cancel_minutes_task(sess)
             # 收尾路径（stop / 异常）在这里统一注销。注销晚于 finalize 是为了
             # 挡住收尾窗口内的迟到重连：那时注册表里的会话还在且无宽限任务，
-            # 会走"已有活跃连接"分支被拒，不会被误认为可续录的新会话。
-            _live_sessions.pop(meeting_id, None)
+            # 锁内重读 meta.status 会看到已终态并直接返回 final。
+            async with _get_live_lock(meeting_id):
+                if _live_sessions.get(meeting_id) is sess:
+                    _live_sessions.pop(meeting_id, None)
             try:
                 await engine.close()
             except Exception:

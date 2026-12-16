@@ -15,7 +15,14 @@ rm -rf "$BUILD_DIR"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
 echo "[2/4] 编译原生 Swift 应用..."
+ARCH="$(uname -m)"
+if [ "$ARCH" = "arm64" ]; then
+  SWIFT_TARGET="arm64-apple-macos13.0"
+else
+  SWIFT_TARGET="x86_64-apple-macos13.0"
+fi
 swiftc -O \
+  -target "$SWIFT_TARGET" \
   -framework Cocoa \
   -framework SwiftUI \
   -framework Combine \
@@ -91,18 +98,24 @@ cat > "$CONTENTS/Info.plist" <<EOF
 EOF
 
 # 本地 ad-hoc 签名，减少系统安全拦截
-codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null 2>&1 || true
+if ! codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null 2>&1; then
+  echo "警告：codesign 签名失败，应用可能无法正常触发系统权限弹窗" >&2
+fi
 
-# 安装到 /Applications（若无权限则安装到 ~/Applications）
+# 原子替换安装到 /Applications（若无权限则安装到 ~/Applications）
 INSTALL_DIR="/Applications"
 if [ ! -w "$INSTALL_DIR" ]; then
   INSTALL_DIR="$HOME/Applications"
   mkdir -p "$INSTALL_DIR"
 fi
 
-rm -rf "$INSTALL_DIR/${APP_NAME}.app"
-cp -R "$APP_BUNDLE" "$INSTALL_DIR/${APP_NAME}.app"
+STAGE_APP="$INSTALL_DIR/.${APP_NAME}.app.new"
+DEST_APP="$INSTALL_DIR/${APP_NAME}.app"
+rm -rf "$STAGE_APP"
+cp -R "$APP_BUNDLE" "$STAGE_APP"
+rm -rf "$DEST_APP"
+mv "$STAGE_APP" "$DEST_APP"
 
 echo "构建并安装完成："
 echo "  构建副本: $APP_BUNDLE"
-echo "  已安装至: $INSTALL_DIR/${APP_NAME}.app"
+echo "  已安装至: $DEST_APP"
