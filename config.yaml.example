@@ -36,3 +36,7 @@ server:
 
 storage:
   data_dir: "./data"
+
+mcp:
+  expose_notes: false       # 默认不对外部 AI 暴露个人私密笔记，可在「设置 → AI 接入」按需开启
+  allow_write: true         # 允许外部 AI 轻度写回（打标签、重命名说话人、追加笔记）

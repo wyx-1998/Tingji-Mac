@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>伢记 · 小伢儿的会议助手</title>
-  <link rel="stylesheet" href="/static/style.css?v=32">
+  <link rel="stylesheet" href="/static/style.css?v=33">
 </head>
 <body>
   <header class="top-chrome">
@@ -103,6 +103,7 @@
         <button class="stab" data-stab="hotwords" type="button">热词</button>
         <button class="stab" data-stab="dir" type="button">数据目录</button>
         <button class="stab" data-stab="llm" type="button">LLM 配置</button>
+        <button class="stab" data-stab="mcp" type="button">AI 接入</button>
         <button class="stab" data-stab="server" type="button">服务</button>
       </div>
       <div class="settings-body">
@@ -178,6 +179,34 @@
         <div class="modal-actions"><button id="templates-save-btn" class="primary" type="button">保存模板</button></div>
       </div>
 
+      <div class="spanel" data-spanel="mcp">
+        <h4 class="ssection">本地 MCP 接入（stdio）</h4>
+        <p class="hint">让外部 AI（Claude Desktop、Cursor、Antigravity、Codex 等）直接读取本机会议纪要、逐字稿、参会人与待办。直接读取本地数据目录，<b>无需启动 8000 服务即可查询</b>。</p>
+
+        <div class="mcp-toggles">
+          <label class="think-row"><input id="mcp-expose-notes" type="checkbox"> 允许外部 AI 读取「个人笔记」（默认关闭，防私密批注误外发）</label>
+          <label class="think-row"><input id="mcp-allow-write" type="checkbox" checked> 允许外部 AI 轻度写回（给会议打标签、重命名说话人、追加笔记）</label>
+        </div>
+        <div class="modal-actions" style="margin-top:8px">
+          <button id="mcp-save-btn" class="primary" type="button">保存权限设置</button>
+        </div>
+        <div id="mcp-result" class="settings-result"></div>
+
+        <hr class="ssep">
+        <div class="mcp-snippet-head">
+          <span class="ssection" style="margin:0">一键复制客户端配置</span>
+          <div class="mcp-format-row">
+            <button class="mini mcp-fmt-btn active" data-fmt="json" type="button">通用 JSON</button>
+            <button class="mini mcp-fmt-btn" data-fmt="toml" type="button">Codex TOML</button>
+          </div>
+        </div>
+        <pre id="mcp-snippet" class="mcp-snippet">加载中…</pre>
+        <div class="modal-actions" style="margin-top:8px">
+          <button id="mcp-copy-btn" class="primary" type="button">一键复制配置</button>
+        </div>
+        <p class="hint" id="mcp-tools-hint" style="margin-top:10px"></p>
+      </div>
+
       <div class="spanel" data-spanel="server">
         <h4 class="ssection">语音识别模型</h4>
         <div id="asr-status-line" class="hint">加载中…</div>
@@ -227,6 +256,6 @@
 
   <script src="/static/access.js?v=1"></script>
   <script src="/static/common.js?v=8"></script>
-  <script src="/static/app.js?v=26"></script>
+  <script src="/static/app.js?v=27"></script>
 </body>
 </html>

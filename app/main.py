@@ -713,6 +713,95 @@ async def set_server_settings(payload: dict):
     }
 
 
+def _mcp_python_path(project_dir: Path) -> str:
+    for cand in (
+        project_dir / ".venv" / "bin" / "python",
+        project_dir / ".venv" / "Scripts" / "python.exe",
+    ):
+        if cand.exists():
+            return str(cand)
+    return sys.executable
+
+
+def _persist_mcp_config(expose_notes: bool, allow_write: bool) -> None:
+    def m(raw):
+        sec = raw.setdefault("mcp", {})
+        sec["expose_notes"] = bool(expose_notes)
+        sec["allow_write"] = bool(allow_write)
+    _update_config_yaml(m)
+
+
+@app.get("/api/settings/mcp")
+async def get_mcp_settings():
+    from app.config import MCPConfig
+    from app.mcp_server import TOOL_DEFINITIONS
+
+    mcp_cfg = getattr(config, "mcp", None) if config else None
+    if mcp_cfg is None:
+        mcp_cfg = MCPConfig()
+    project_dir = Path(__file__).resolve().parent.parent
+    cpath = Path(CONFIG_PATH).resolve()
+    py_path = _mcp_python_path(project_dir)
+    entry = {
+        "command": py_path,
+        "args": ["-m", "app.mcp_server"],
+        "cwd": str(project_dir),
+        "env": {"YAJI_CONFIG": str(cpath)},
+    }
+    json_snippet = json.dumps({"mcpServers": {"yaji-meeting": entry}}, ensure_ascii=False, indent=2)
+
+    def _toml_esc(s: str) -> str:
+        return s.replace("\\", "\\\\").replace('"', '\\"')
+
+    toml_snippet = (
+        "[mcp_servers.yaji-meeting]\n"
+        f'command = "{_toml_esc(py_path)}"\n'
+        'args = ["-m", "app.mcp_server"]\n'
+        f'cwd = "{_toml_esc(str(project_dir))}"\n'
+        "\n[mcp_servers.yaji-meeting.env]\n"
+        f'YAJI_CONFIG = "{_toml_esc(str(cpath))}"'
+    )
+    tools = [
+        {
+            "name": t["name"],
+            "mode": "read" if (t.get("annotations") or {}).get("readOnlyHint") else "write",
+            "description": t["description"],
+        }
+        for t in TOOL_DEFINITIONS
+    ]
+    return {
+        "expose_notes": bool(mcp_cfg.expose_notes),
+        "allow_write": bool(mcp_cfg.allow_write),
+        "python_path": py_path,
+        "project_dir": str(project_dir),
+        "config_path": str(cpath),
+        "data_dir": str(storage.get_data_dir()),
+        "json_snippet": json_snippet,
+        "toml_snippet": toml_snippet,
+        "tools": tools,
+    }
+
+
+@app.post("/api/settings/mcp")
+async def set_mcp_settings(payload: dict):
+    from app.config import MCPConfig
+
+    if config is None:
+        raise HTTPException(500, "config not loaded")
+    if getattr(config, "mcp", None) is None:
+        config.mcp = MCPConfig()
+    if "expose_notes" in payload:
+        config.mcp.expose_notes = bool(payload["expose_notes"])
+    if "allow_write" in payload:
+        config.mcp.allow_write = bool(payload["allow_write"])
+    _persist_mcp_config(config.mcp.expose_notes, config.mcp.allow_write)
+    return {
+        "ok": True,
+        "expose_notes": config.mcp.expose_notes,
+        "allow_write": config.mcp.allow_write,
+    }
+
+
 def _persist_server_config(host: str, port: int, idle_min: int, ssl=None) -> None:
     def m(raw):
         raw.setdefault("server", {})["host"] = host

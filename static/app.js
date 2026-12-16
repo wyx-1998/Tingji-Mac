@@ -670,6 +670,7 @@ document.querySelectorAll('.stab').forEach(btn => {
     if (btn.dataset.stab === 'llm') loadLLM();
     if (btn.dataset.stab === 'hotwords') loadHotwords();
     if (btn.dataset.stab === 'templates') loadTemplates();
+    if (btn.dataset.stab === 'mcp') loadMcp();
     if (btn.dataset.stab === 'server') { loadAsrStatus(); loadServer(); }
   });
 });
@@ -927,6 +928,88 @@ async function loadOnboard() {
       bar.classList.add('hidden');
     });
   } catch {}
+}
+
+// --- AI 接入 (本地 stdio MCP) ---
+let _mcpData = null;
+let _mcpFmt = 'json';
+
+function renderMcpSnippet() {
+  const pre = document.getElementById('mcp-snippet');
+  if (!pre || !_mcpData) return;
+  pre.textContent = _mcpFmt === 'toml' ? (_mcpData.toml_snippet || '') : (_mcpData.json_snippet || '');
+  document.querySelectorAll('.mcp-fmt-btn').forEach(b => {
+    b.classList.toggle('active', b.dataset.fmt === _mcpFmt);
+  });
+}
+
+async function loadMcp() {
+  const res = document.getElementById('mcp-result');
+  const pre = document.getElementById('mcp-snippet');
+  const hint = document.getElementById('mcp-tools-hint');
+  if (res) res.textContent = '';
+  try {
+    const r = await fetch('/api/settings/mcp');
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.detail || `HTTP ${r.status}`);
+    _mcpData = d;
+    const expEl = document.getElementById('mcp-expose-notes');
+    const wrEl = document.getElementById('mcp-allow-write');
+    if (expEl) expEl.checked = !!d.expose_notes;
+    if (wrEl) wrEl.checked = !!d.allow_write;
+    renderMcpSnippet();
+    if (hint && Array.isArray(d.tools)) {
+      const readCnt = d.tools.filter(t => t.mode === 'read').length;
+      const writeCnt = d.tools.filter(t => t.mode === 'write').length;
+      hint.textContent = `已提供 ${readCnt} 个读取工具 + ${writeCnt} 个轻度写回工具 + 4 类会议资源（数据目录：${d.data_dir}）`;
+    }
+  } catch (e) {
+    if (pre) pre.textContent = '加载失败：' + e.message;
+  }
+}
+
+document.querySelectorAll('.mcp-fmt-btn').forEach(btn => {
+  btn.addEventListener('click', () => {
+    _mcpFmt = btn.dataset.fmt || 'json';
+    renderMcpSnippet();
+  });
+});
+
+const mcpSaveBtn = document.getElementById('mcp-save-btn');
+if (mcpSaveBtn) {
+  mcpSaveBtn.addEventListener('click', async () => {
+    const res = document.getElementById('mcp-result');
+    const expose_notes = !!document.getElementById('mcp-expose-notes')?.checked;
+    const allow_write = !!document.getElementById('mcp-allow-write')?.checked;
+    try {
+      const r = await fetch('/api/settings/mcp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ expose_notes, allow_write }),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (r.ok) {
+        res.style.color = 'var(--ok)';
+        res.textContent = '已保存，外部 AI 下次调用 MCP 工具时立即生效（无需重启客户端）';
+      } else {
+        res.style.color = 'var(--danger)';
+        res.textContent = '保存失败：' + (d.detail || `HTTP ${r.status}`);
+      }
+    } catch (e) {
+      res.style.color = 'var(--danger)';
+      res.textContent = '保存失败：' + e.message;
+    }
+  });
+}
+
+const mcpCopyBtn = document.getElementById('mcp-copy-btn');
+if (mcpCopyBtn) {
+  mcpCopyBtn.addEventListener('click', async () => {
+    const text = document.getElementById('mcp-snippet')?.textContent || '';
+    if (!text || text.startsWith('加载')) return;
+    const ok = await copyTextReliable(text);
+    showToast(ok ? '已复制 MCP 配置片段' : '复制失败：请手动全选复制', ok ? 'ok' : 'error');
+  });
 }
 
 // --- ASR 模型状态 + 端口/服务 ---

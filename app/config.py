@@ -1,6 +1,6 @@
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import yaml
@@ -79,11 +79,20 @@ class StorageConfig:
 
 
 @dataclass
+class MCPConfig:
+    # 默认不向外部 AI 暴露个人私密笔记；用户可在设置页「AI 接入」按需开启
+    expose_notes: bool = False
+    # 允许外部 AI 轻度写回（打标签、重命名说话人、追加个人笔记）
+    allow_write: bool = True
+
+
+@dataclass
 class Config:
     asr: ASRConfig
     llm: LLMConfig
     server: ServerConfig
     storage: StorageConfig
+    mcp: MCPConfig = field(default_factory=MCPConfig)
 
 
 def _expand_env(value):
@@ -114,4 +123,5 @@ def load_config(path: str) -> Config:
         ),
         server=ServerConfig(**raw["server"]),
         storage=StorageConfig(**(raw.get("storage") or {})),
+        mcp=MCPConfig(**(raw.get("mcp") or {})),
     )
