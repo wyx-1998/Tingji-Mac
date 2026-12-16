@@ -523,7 +523,7 @@ final class TingjiMainWindowController: NSObject, NSWindowDelegate, WKNavigation
             let h = max(560, vf.height - pad * 2)
             targetFrame = NSRect(x: vf.maxX - w - pad, y: vf.minY + pad, width: w, height: h)
             isPinned = true
-            win.title = "听记 · 会议伴生"
+            win.title = "伢记 · 会议伴生"
         case .full:
             let w = min(1220, vf.width - 48)
             let h = min(820, vf.height - 48)
@@ -534,7 +534,7 @@ final class TingjiMainWindowController: NSObject, NSWindowDelegate, WKNavigation
                 height: h
             )
             isPinned = false
-            win.title = "听记 Tingji（本机离线）"
+            win.title = "伢记 · 小伢儿的会议助手"
         }
 
         win.level = isPinned ? .floating : .normal
@@ -586,7 +586,7 @@ final class TingjiMainWindowController: NSObject, NSWindowDelegate, WKNavigation
             backing: .buffered,
             defer: false
         )
-        win.title = "听记 Tingji"
+        win.title = "伢记 · 小伢儿的会议助手"
         win.titleVisibility = .hidden
         win.titlebarAppearsTransparent = true
         win.isMovableByWindowBackground = false
@@ -655,7 +655,7 @@ final class TingjiMainWindowController: NSObject, NSWindowDelegate, WKNavigation
         </head>
         <body>
           <div class="spinner"></div>
-          <div class="title">正在启动本机听记服务…</div>
+          <div class="title">正在启动本机伢记服务…</div>
           <div class="sub">全程本地运行，不依赖在线网站</div>
         </body>
         </html>
@@ -802,8 +802,8 @@ final class TingjiMainWindowController: NSObject, NSWindowDelegate, WKNavigation
           .desc { font-size: 13px; opacity: 0.78; max-width: 420px; text-align: center; }
         </style></head>
         <body>
-          <div class="title">本地听记服务未连接</div>
-          <div class="desc">请先点击桌面挂件的「开启听记」，然后点左上角刷新按钮。</div>
+          <div class="title">本地伢记服务未连接</div>
+          <div class="desc">请先点击桌面组件的「开启伢记」，然后按 Cmd+R 刷新。</div>
         </body></html>
         """
         webView.loadHTMLString(html, baseURL: nil)
@@ -882,7 +882,7 @@ final class TingjiMainWindowController: NSObject, NSWindowDelegate, WKNavigation
 
     func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping @MainActor () -> Void) {
         let alert = NSAlert()
-        alert.messageText = "听记提示"
+        alert.messageText = "伢记提示"
         alert.informativeText = message
         alert.addButton(withTitle: "好")
         if let win = window {
@@ -941,7 +941,7 @@ enum WidgetPlacementMode: String {
 }
 
 enum LaunchAgentManager {
-    static let label = "local.tingji.widget"
+    static let label = "local.yaji.meeting"
 
     static var plistURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
@@ -953,7 +953,7 @@ enum LaunchAgentManager {
     }
 
     static func installedExecutablePath() -> String {
-        let standardPath = "/Applications/听记挂件.app/Contents/MacOS/TingjiWidget"
+        let standardPath = "/Applications/伢记.app/Contents/MacOS/TingjiWidget"
         if FileManager.default.isExecutableFile(atPath: standardPath) {
             return standardPath
         }
@@ -1064,10 +1064,10 @@ struct WidgetCardView: View {
 
     private var actionButtonTitle: String {
         switch manager.state {
-        case .running: return "关闭听记"
+        case .running: return "关闭伢记"
         case .starting: return "启动中…"
         case .stopping: return "关闭中…"
-        case .stopped, .error: return "开启听记"
+        case .stopped, .error: return "开启伢记"
         }
     }
 
@@ -1087,7 +1087,7 @@ struct WidgetCardView: View {
                     }
 
                     VStack(alignment: .leading, spacing: 1) {
-                        Text("听记 Tingji")
+                        Text("伢记 · 会议助手")
                             .font(.system(size: 13.5, weight: .semibold))
                             .foregroundColor(.primary)
                         Text(statusSubtitle)
@@ -1158,7 +1158,7 @@ struct WidgetCardView: View {
 
                 HStack(spacing: 7) {
                     QuickActionButton(
-                        title: "打开听记",
+                        title: "打开伢记",
                         systemImage: "macwindow",
                         action: onOpenHome
                     )
@@ -1261,7 +1261,7 @@ final class FloatingWidgetPanel: NSPanel {
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
-    private static let revealNotification = Notification.Name("local.tingji.widget.reveal")
+    private static let revealNotification = Notification.Name("local.yaji.meeting.reveal")
     private static let widgetSize = NSSize(width: 248, height: 138)
 
     private var manager: TingjiServiceManager!
@@ -1293,7 +1293,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // 单实例保护：若已有实例在运行，通知其显形并退出重复实例
-        let myBundleId = Bundle.main.bundleIdentifier ?? "local.tingji.widget"
+        let myBundleId = Bundle.main.bundleIdentifier ?? "local.yaji.meeting"
         let myPid = ProcessInfo.processInfo.processIdentifier
         let others = NSRunningApplication.runningApplications(withBundleIdentifier: myBundleId)
             .filter { $0.processIdentifier != myPid }
@@ -1361,7 +1361,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         let appMenuItem = NSMenuItem()
         let appMenu = NSMenu()
-        appMenu.addItem(withTitle: "退出听记挂件", action: #selector(menuQuitKeepService), keyEquivalent: "q")
+        appMenu.addItem(withTitle: "退出伢记", action: #selector(menuQuitKeepService), keyEquivalent: "q")
         appMenuItem.submenu = appMenu
         mainMenu.addItem(appMenuItem)
 
@@ -1516,13 +1516,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             symbolName = "waveform.circle"
         }
 
-        if let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "听记") {
+        if let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "伢记") {
             let config = NSImage.SymbolConfiguration(pointSize: 15, weight: .medium)
             let configured = image.withSymbolConfiguration(config) ?? image
             configured.isTemplate = true
             button.image = configured
         }
-        button.title = manager.state.isRunning ? " 听" : ""
+        button.title = manager.state.isRunning ? " 伢" : ""
     }
 
     private func rebuildMenu() {
@@ -1547,13 +1547,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         menu.addItem(statusItemRow)
         menu.addItem(.separator())
 
-        let toggleTitle = manager.state.isRunning ? "关闭听记服务" : "开启听记服务"
+        let toggleTitle = manager.state.isRunning ? "关闭伢记服务" : "开启伢记服务"
         let toggleItem = NSMenuItem(title: toggleTitle, action: #selector(menuToggleService), keyEquivalent: "s")
         toggleItem.target = self
         toggleItem.isEnabled = !manager.state.isBusy
         menu.addItem(toggleItem)
 
-        let openHome = NSMenuItem(title: "打开听记（宽屏复盘）", action: #selector(menuOpenHome), keyEquivalent: "o")
+        let openHome = NSMenuItem(title: "打开伢记（宽屏复盘）", action: #selector(menuOpenHome), keyEquivalent: "o")
         openHome.target = self
         menu.addItem(openHome)
 

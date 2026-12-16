@@ -1765,7 +1765,7 @@ async function load() {
       templates = td.templates || [];
     } catch (e) { templates = []; }
     document.getElementById('m-title').textContent = meta.title;
-    document.getElementById('m-page-title').textContent = `${meta.title} · 听记`;
+    document.getElementById('m-page-title').textContent = `${meta.title} · 伢记`;
     const durationStr = meta.duration_ms
       ? `${Math.floor(meta.duration_ms/60000)}分${Math.floor((meta.duration_ms%60000)/1000)}秒`
       : '--';

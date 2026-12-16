@@ -491,7 +491,7 @@ function enterReconnect() {
   disconnected = true;
   disconnectAt = Date.now();
   reconnectAttempts = 0;
-  document.title = "⚠ 连接中断 - 听记实时记录";
+  document.title = "⚠ 连接中断 - 伢记实时记录";
   setStatus("连接中断，正在自动重连…（恢复后继续记录，中断期间的内容不录制）");
   scheduleReconnect();
 }

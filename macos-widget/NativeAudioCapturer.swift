@@ -103,7 +103,7 @@ final class NativeAudioCapturer: NSObject, SCStreamOutput, SCStreamDelegate, @un
                 if mode == .both || mode == .mic {
                     let granted = await requestMicPermission()
                     guard granted else {
-                        onError("未获得麦克风权限，请在「系统设置 → 隐私与安全性 → 麦克风」勾选听记挂件", false)
+                        onError("未获得麦克风权限，请在「系统设置 → 隐私与安全性 → 麦克风」勾选「伢记」", false)
                         return
                     }
                 }
@@ -129,7 +129,7 @@ final class NativeAudioCapturer: NSObject, SCStreamOutput, SCStreamDelegate, @un
                      msg.contains("拒绝") ||
                      (error as NSError).code == -3801)
                 if needPerm {
-                    onError("需要授予「屏幕与系统音频录制」权限才能录制腾讯会议对方声音（点击右侧按钮前往系统设置勾选「听记挂件」后重试）", true)
+                    onError("需要授予「屏幕与系统音频录制」权限才能录制腾讯会议对方声音（点击右侧按钮前往系统设置勾选「伢记」后重试）", true)
                 } else {
                     onError("音频采集启动失败：\(msg)", false)
                 }

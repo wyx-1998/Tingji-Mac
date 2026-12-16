@@ -3,7 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-APP_NAME="听记挂件"
+APP_NAME="伢记"
 BUILD_DIR="$SCRIPT_DIR/build"
 APP_BUNDLE="$BUILD_DIR/${APP_NAME}.app"
 CONTENTS="$APP_BUNDLE/Contents"
@@ -56,7 +56,7 @@ cat > "$CONTENTS/Info.plist" <<EOF
   <key>CFBundleIconFile</key>
   <string>AppIcon</string>
   <key>CFBundleIdentifier</key>
-  <string>local.tingji.widget</string>
+  <string>local.yaji.meeting</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>
@@ -74,11 +74,11 @@ cat > "$CONTENTS/Info.plist" <<EOF
   <key>NSHighResolutionCapable</key>
   <true/>
   <key>NSMicrophoneUsageDescription</key>
-  <string>听记需要使用麦克风进行本机离线实时语音转写。</string>
+  <string>伢记需要使用麦克风进行本机离线实时语音转写。</string>
   <key>NSScreenCaptureUsageDescription</key>
-  <string>听记需要捕获系统音频以实时转录腾讯会议中对方的发言声音（不会保存任何屏幕画面）。</string>
+  <string>伢记需要捕获系统音频以实时转录腾讯会议中对方的发言声音（不会保存任何屏幕画面）。</string>
   <key>NSAudioCaptureUsageDescription</key>
-  <string>听记需要捕获系统音频以实时转录会议中对方的发言声音。</string>
+  <string>伢记需要捕获系统音频以实时转录会议中对方的发言声音。</string>
   <key>NSAppTransportSecurity</key>
   <dict>
     <key>NSAllowsLocalNetworking</key>
