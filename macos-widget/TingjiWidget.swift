@@ -1086,24 +1086,15 @@ struct WidgetCardView: View {
     private var statusSubtitle: String {
         switch manager.state {
         case .running:
-            return "本机运行中 · :\(manager.endpoint.port)"
+            return "运行中 · :\(manager.endpoint.port)"
         case .starting:
-            return "正在启动服务…"
+            return "正在启动本地引擎…"
         case .stopping:
-            return "正在关闭服务…"
+            return "正在停止服务…"
         case .stopped:
-            return "已停止 · \(placementMode.displayName)"
+            return "待机中 · 点击自动启动"
         case .error:
             return "启动异常，点击查看日志"
-        }
-    }
-
-    private var actionButtonTitle: String {
-        switch manager.state {
-        case .running: return "关闭伢记"
-        case .starting: return "启动中…"
-        case .stopping: return "关闭中…"
-        case .stopped, .error: return "开启伢记"
         }
     }
 
@@ -1111,7 +1102,7 @@ struct WidgetCardView: View {
         ZStack {
             VisualEffectBackground(material: .popover, blendingMode: .behindWindow)
 
-            VStack(alignment: .leading, spacing: 11) {
+            VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
                     ZStack {
                         Circle()
@@ -1137,73 +1128,82 @@ struct WidgetCardView: View {
                             }
                     }
 
-                    Spacer()
+                    Spacer(minLength: 4)
 
-                    Button(action: onTogglePlacement) {
-                        Image(systemName: placementMode == .floating ? "pin.fill" : "pin")
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundColor(placementMode == .floating ? .primary : .secondary)
-                            .frame(width: 24, height: 24)
-                            .background(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .fill(Color.primary.opacity(placementMode == .floating ? 0.10 : 0.04))
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .strokeBorder(Color.primary.opacity(placementMode == .floating ? 0.16 : 0.08), lineWidth: 0.8)
-                            )
+                    HStack(spacing: 5) {
+                        if manager.state.isRunning || manager.state == .stopping {
+                            Button(action: { manager.stopService() }) {
+                                Image(systemName: "power")
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundColor(.secondary)
+                                    .frame(width: 24, height: 24)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                            .fill(Color.primary.opacity(0.04))
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                            .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.8)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(manager.state.isBusy)
+                            .help("停止本地后台服务")
+                        }
+
+                        Button(action: onTogglePlacement) {
+                            Image(systemName: placementMode == .floating ? "pin.fill" : "pin")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundColor(placementMode == .floating ? .primary : .secondary)
+                                .frame(width: 24, height: 24)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .fill(Color.primary.opacity(placementMode == .floating ? 0.10 : 0.04))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .strokeBorder(Color.primary.opacity(placementMode == .floating ? 0.16 : 0.08), lineWidth: 0.8)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .help(
+                            placementMode == .desktop
+                                ? "当前常驻桌面壁纸层（不挡窗口）· 点击切换为悬浮置顶"
+                                : "当前悬浮置顶 · 点击切回常驻桌面壁纸层"
+                        )
                     }
-                    .buttonStyle(.plain)
-                    .help(
-                        placementMode == .desktop
-                            ? "当前常驻桌面壁纸层（不挡窗口）· 点击切换为悬浮置顶"
-                            : "当前悬浮置顶 · 点击切回常驻桌面壁纸层"
-                    )
                 }
 
-                Button(action: { manager.toggleService() }) {
+                Button(action: onOpenLive) {
                     HStack(spacing: 7) {
                         if manager.state.isBusy {
                             ProgressView()
                                 .controlSize(.small)
-                                .scaleEffect(0.8)
+                                .scaleEffect(0.78)
                         } else {
-                            Image(systemName: manager.state.isRunning ? "power" : "play.fill")
-                                .font(.system(size: 11.5, weight: .semibold))
+                            Circle()
+                                .fill(Color(red: 0.29, green: 0.87, blue: 0.50))
+                                .frame(width: 7, height: 7)
                         }
-                        Text(actionButtonTitle)
+                        Text(manager.state == .starting ? "正在启动…" : "开始实时记录")
                             .font(.system(size: 12.5, weight: .semibold))
                     }
                     .frame(maxWidth: .infinity)
-                    .frame(height: 33)
-                    .foregroundColor(manager.state.isRunning ? .primary : primaryFg)
+                    .frame(height: 34)
+                    .foregroundColor(primaryFg)
                     .background(
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(manager.state.isRunning ? Color.primary.opacity(0.06) : primaryBg)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(
-                                manager.state.isRunning ? Color.primary.opacity(0.14) : Color.clear,
-                                lineWidth: 1
-                            )
+                            .fill(primaryBg)
                     )
                 }
                 .buttonStyle(.plain)
-                .disabled(manager.state.isBusy)
+                .disabled(manager.state == .stopping)
 
-                HStack(spacing: 7) {
-                    QuickActionButton(
-                        title: "打开伢记",
-                        systemImage: "macwindow",
-                        action: onOpenHome
-                    )
-                    QuickActionButton(
-                        title: "实时录音",
-                        systemImage: "waveform",
-                        action: onOpenLive
-                    )
-                }
+                QuickActionButton(
+                    title: "历史会议",
+                    systemImage: "doc.text",
+                    action: onOpenHome
+                )
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 13)
@@ -1215,6 +1215,11 @@ struct WidgetCardView: View {
                 .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
         )
         .contextMenu {
+            Button(manager.state.isRunning ? "停止后台服务" : "仅启动后台服务") {
+                manager.toggleService()
+            }
+            .disabled(manager.state.isBusy)
+            Divider()
             Button(placementMode == .desktop ? "切换为悬浮置顶" : "切换为贴在桌面（不挡窗口）") {
                 onTogglePlacement()
             }
