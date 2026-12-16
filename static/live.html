@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>实时记录 · 听记</title>
-  <link rel="stylesheet" href="/static/style.css?v=28">
+  <link rel="stylesheet" href="/static/style.css?v=29">
 </head>
 <body class="live-page">
   <header class="top-chrome">
@@ -58,15 +58,18 @@
       </div>
     </section>
 
+    <!-- 同屏双区：窄栏上下同看（支持拖动分割线调高），宽屏左右双栏 -->
     <section class="live-workspace">
-      <div class="live-panes">
-        <section id="live-pane-minutes" class="live-pane" role="tabpanel">
-          <div class="live-col-label">实时纪要</div>
-          <div class="live-pane-scroll">
+      <div id="live-panes" class="live-panes">
+        <section id="live-pane-minutes" class="live-pane live-pane-minutes">
+          <div class="live-col-label">
+            <span class="live-col-title">实时纪要</span>
+            <span id="live-minutes-badge" class="live-col-meta">自动滚动提炼</span>
+          </div>
+          <div id="live-minutes-scroll" class="live-pane-scroll live-minutes-scroll">
             <div id="live-minutes-body">
-              <div class="live-placeholder">
-                开始记录后，约 20–30 秒起自动滚动提炼实时纪要<br>
-                含核心进展、要点、结论与待办，停录后自动衔接终版
+              <div class="live-placeholder compact">
+                开录约 20 秒起自动滚动提炼核心进展、结论与待办
               </div>
             </div>
             <div class="live-notes-inline">
@@ -79,18 +82,25 @@
           </div>
         </section>
 
-        <section id="live-pane-lines" class="live-pane active" role="tabpanel">
-          <div class="live-col-label">实时字幕</div>
-          <div class="live-pane-scroll">
+        <div id="live-splitter" class="live-splitter" role="separator" aria-orientation="horizontal" title="上下拖动调整纪要与字幕高度（双击复位）">
+          <span class="live-splitter-grip" aria-hidden="true"></span>
+        </div>
+
+        <section id="live-pane-lines" class="live-pane live-pane-lines">
+          <div class="live-col-label">
+            <span class="live-col-title">实时字幕 <span id="live-lines-count" class="lm-count hidden">0</span></span>
+            <span class="live-col-meta">逐句滚动</span>
+          </div>
+          <div id="live-lines-scroll" class="live-pane-scroll live-lines-scroll">
             <ul id="live-lines" class="live-lines">
-              <li class="live-placeholder">点击下方悬浮胶囊「开始记录」<br>开会时的实时语音会在这里逐句滚动</li>
+              <li class="live-placeholder compact">点击下方「开始记录」，实时语音会在这里逐句滚动</li>
             </ul>
           </div>
         </section>
       </div>
     </section>
 
-    <!-- 底部悬浮声波胶囊（Granola Floating Pill） -->
+    <!-- 底部极简悬浮声波胶囊（无需切换 Tab，直接控制录音） -->
     <div class="pill-dock">
       <div class="floating-pill">
         <button id="live-start" class="pill-start-btn" type="button">
@@ -105,18 +115,6 @@
           <span id="live-timer" class="live-timer">00:00</span>
         </div>
 
-        <span class="pill-sep pill-tab-group" aria-hidden="true"></span>
-        <div class="pill-tab-group" style="display:inline-flex;align-items:center;gap:2px;" role="tablist" aria-label="实时视图切换">
-          <button id="live-tab-minutes" class="pill-tab live-pane-tab" type="button" role="tab" data-pane="minutes">
-            <span>纪要</span>
-            <span id="live-minutes-dot" class="lm-dot hidden" aria-hidden="true"></span>
-          </button>
-          <button id="live-tab-lines" class="pill-tab live-pane-tab active" type="button" role="tab" data-pane="lines">
-            <span>字幕</span>
-            <span id="live-lines-count" class="lm-count hidden">0</span>
-          </button>
-        </div>
-
         <button id="live-stop" class="pill-stop-btn hidden" type="button" disabled title="停止记录并生成终版纪要" aria-label="停止记录">
           <svg width="9" height="9" viewBox="0 0 12 12" fill="currentColor"><rect x="1.5" y="1.5" width="9" height="9" rx="2"/></svg>
         </button>
@@ -126,6 +124,6 @@
 
   <script src="/static/access.js?v=1"></script>
   <script src="/static/common.js?v=6"></script>
-  <script src="/static/live.js?v=20"></script>
+  <script src="/static/live.js?v=21"></script>
 </body>
 </html>

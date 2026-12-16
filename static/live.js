@@ -203,25 +203,54 @@ if ($("live-copy-btn")) {
   });
 }
 
-// === 实时纪要视图与 Tab 切换 ===
+// === 窄栏上下分割线拖拽调高（双击复位，持久化比例） ===
+(function initLiveSplitter() {
+  const splitter = $("live-splitter");
+  const panes = $("live-panes");
+  const topPane = $("live-pane-minutes");
+  if (!splitter || !panes || !topPane) return;
 
-function switchLivePane(pane) {
-  activeLivePane = pane === "minutes" ? "minutes" : "lines";
-  document.querySelectorAll(".live-pane-tab").forEach(btn => {
-    btn.classList.toggle("active", btn.dataset.pane === activeLivePane);
+  const KEY = "tingji_live_split_pct";
+  const applyPct = (pct) => {
+    const clamped = Math.max(22, Math.min(78, pct));
+    topPane.style.flex = `0 0 ${clamped}%`;
+  };
+  try {
+    const saved = parseFloat(localStorage.getItem(KEY) || "");
+    if (!isNaN(saved) && saved >= 22 && saved <= 78) applyPct(saved);
+  } catch {}
+
+  let dragging = false;
+  splitter.addEventListener("mousedown", (e) => {
+    dragging = true;
+    splitter.classList.add("dragging");
+    document.body.style.cursor = "row-resize";
+    e.preventDefault();
   });
-  const mPane = $("live-pane-minutes");
-  const lPane = $("live-pane-lines");
-  if (mPane) mPane.classList.toggle("active", activeLivePane === "minutes");
-  if (lPane) lPane.classList.toggle("active", activeLivePane === "lines");
-  if (activeLivePane === "minutes" && $("live-minutes-dot")) {
-    $("live-minutes-dot").classList.add("hidden");
-  }
-}
+  window.addEventListener("mousemove", (e) => {
+    if (!dragging) return;
+    const rect = panes.getBoundingClientRect();
+    if (rect.height <= 0) return;
+    const pct = ((e.clientY - rect.top) / rect.height) * 100;
+    applyPct(pct);
+    try { localStorage.setItem(KEY, String(Math.round(Math.max(22, Math.min(78, pct))))); } catch {}
+  });
+  window.addEventListener("mouseup", () => {
+    if (!dragging) return;
+    dragging = false;
+    splitter.classList.remove("dragging");
+    document.body.style.cursor = "";
+  });
+  splitter.addEventListener("dblclick", () => {
+    applyPct(54);
+    try { localStorage.removeItem(KEY); } catch {}
+  });
+})();
 
-document.querySelectorAll(".live-pane-tab").forEach(btn => {
-  btn.addEventListener("click", () => switchLivePane(btn.dataset.pane));
-});
+function scrollLinesToBottom() {
+  const box = $("live-lines-scroll") || $("live-lines");
+  if (box) box.scrollTop = box.scrollHeight;
+}
 
 function formatLiveClock(sec) {
   const s = Math.max(0, Math.floor(Number(sec) || 0));
@@ -234,9 +263,12 @@ function formatLiveClock(sec) {
 
 function setLiveMinutesMeta(text, isUpdating = false) {
   const el = $("live-minutes-meta");
-  if (!el) return;
-  el.textContent = text;
-  el.classList.toggle("updating", !!isUpdating);
+  if (el) {
+    el.textContent = text;
+    el.classList.toggle("updating", !!isUpdating);
+  }
+  const badge = $("live-minutes-badge");
+  if (badge && text) badge.textContent = text;
 }
 
 function renderLiveMinutes(data, version, updatedAt) {
@@ -276,10 +308,6 @@ function renderLiveMinutes(data, version, updatedAt) {
   const verText = liveMinutesVersion ? `第 ${liveMinutesVersion} 版` : "已更新";
   const timeText = updatedAt ? ` · ${updatedAt}` : "";
   setLiveMinutesMeta(`${verText}${timeText}`, false);
-
-  if (activeLivePane !== "minutes" && $("live-minutes-dot")) {
-    $("live-minutes-dot").classList.remove("hidden");
-  }
 }
 
 function buildLiveMinutesMarkdown() {
@@ -358,7 +386,7 @@ function appendSentence(s) {
   const tsStr = startTime ? formatTimer(Date.now() - startTime) : "";
   li.innerHTML = `${tsStr ? `<span class="live-ts">${tsStr}</span>` : ""}<span class="live-text">${escapeHtml(s.text)}</span>`;
   ul.appendChild(li);
-  ul.scrollTop = ul.scrollHeight;
+  scrollLinesToBottom();
   liveSentenceCount += 1;
   const cnt = $("live-lines-count");
   if (cnt) {
@@ -379,7 +407,7 @@ function updatePartial(text) {
     ul.appendChild(partial);
   }
   partial.querySelector(".live-text").textContent = text;
-  ul.scrollTop = ul.scrollHeight;
+  scrollLinesToBottom();
 }
 
 function clearPartial() {
