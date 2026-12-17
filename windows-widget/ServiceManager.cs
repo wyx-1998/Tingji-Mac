@@ -28,6 +28,7 @@ public sealed record ServerEndpoint(string Scheme, string Host, int Port)
 
     public string BaseUrl => $"{Scheme}://{OpenHost}:{Port}";
     public string LiveUrl => $"{Scheme}://{OpenHost}:{Port}/live";
+    public string LiveAutoStartUrl => $"{Scheme}://{OpenHost}:{Port}/live?autostart=1";
 }
 
 public sealed class ServiceManager : IDisposable

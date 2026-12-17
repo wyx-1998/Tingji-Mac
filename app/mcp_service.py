@@ -688,6 +688,8 @@ def update_meeting_tags(
 
     final = final[:20]
     storage.update_meta(meeting_id, tags=final)
+    if final:
+        storage.add_tags_to_library(final)
     return {"ok": True, "meeting_id": meeting_id, "tags": final}
 
 

@@ -465,42 +465,208 @@ function openRename(m) {
   setTimeout(() => { input.select(); }, 10);
 }
 
+let tagLibrary = [];
+let tagUsageCounts = {};
+
+async function fetchTagLibrary() {
+  try {
+    const r = await fetch('/api/tags');
+    if (r.ok) {
+      const d = await r.json();
+      if (Array.isArray(d.tags)) tagLibrary = d.tags;
+      if (d.counts && typeof d.counts === 'object') tagUsageCounts = d.counts;
+    }
+  } catch {}
+}
+
+function sortedLibraryTags() {
+  const counts = {};
+  for (const m of allMeetings) {
+    for (const t of (m.tags || [])) counts[t] = (counts[t] || 0) + 1;
+  }
+  for (const [k, v] of Object.entries(tagUsageCounts || {})) {
+    if (counts[k] === undefined) counts[k] = v;
+  }
+  const list = tagLibrary.slice();
+  list.sort((a, b) => {
+    const diff = (counts[b] || 0) - (counts[a] || 0);
+    return diff !== 0 ? diff : a.localeCompare(b, 'zh');
+  });
+  return { list, counts };
+}
+
 function openTags(m) {
   dlgTitle.textContent = '管理标签';
   dlgBody.innerHTML = `
-    <div id="dlg-tags" class="dlg-tags"></div>
+    <div class="dlg-tag-sec">
+      <div class="dlg-tag-sec-label">当前会议已选</div>
+      <div id="dlg-tags" class="dlg-tags"></div>
+    </div>
     <div class="dlg-add">
-      <input id="dlg-input" type="text" placeholder="输入标签后回车添加" maxlength="20">
-      <button id="dlg-add-btn" class="mini" type="button">添加</button>
+      <input id="dlg-input" type="text" placeholder="搜索已有标签，或输入新建后回车" maxlength="20" autocomplete="off">
+      <button id="dlg-add-btn" class="mini" type="button" disabled>添加</button>
+    </div>
+    <div class="dlg-tag-lib">
+      <div class="dlg-tag-lib-head">
+        <span class="dlg-tag-sec-label" id="dlg-lib-title">可选标签（单击选中，高频优先）</span>
+        <button id="dlg-lib-manage" class="dlg-tag-manage-btn" type="button">整理</button>
+      </div>
+      <div id="dlg-tag-pool" class="dlg-tag-pool"></div>
     </div>`;
   dlgActions.innerHTML = '<button id="dlg-cancel" type="button">关闭</button>';
   document.getElementById('dlg-cancel').addEventListener('click', closeDlg);
+
   const input = document.getElementById('dlg-input');
-  const renderChips = () => {
-    const box = document.getElementById('dlg-tags');
-    const tags = m.tags || [];
-    box.innerHTML = tags.length
-      ? tags.map(t => `<button class="tag-chip sm removable" type="button">${escapeHtml(t)}<span class="x" data-tag="${escapeHtml(t)}" role="button" aria-label="移除">×</span></button>`).join('')
-      : '<span class="he-empty">暂无标签</span>';
-    box.querySelectorAll('.x').forEach(x => x.addEventListener('click', async () => {
-      const t = x.dataset.tag;
-      await saveTags(m, (m.tags || []).filter(s => s !== t));
-      renderChips();
-    }));
-  };
-  const add = async () => {
+  const addBtn = document.getElementById('dlg-add-btn');
+  const manageBtn = document.getElementById('dlg-lib-manage');
+  const libTitle = document.getElementById('dlg-lib-title');
+  let manageMode = false;
+  let busy = false;
+
+  const updateActionBtn = () => {
     const v = input.value.trim();
-    if (!v) return;
-    const tags = (m.tags || []).slice();
-    if (!tags.includes(v)) tags.push(v);
-    await saveTags(m, tags);
-    input.value = '';
-    renderChips();
+    const cur = m.tags || [];
+    if (!v) {
+      addBtn.textContent = '添加';
+      addBtn.disabled = true;
+      addBtn.classList.remove('primary');
+      return;
+    }
+    if (cur.includes(v)) {
+      addBtn.textContent = '已选';
+      addBtn.disabled = true;
+      addBtn.classList.remove('primary');
+      return;
+    }
+    addBtn.disabled = false;
+    if (tagLibrary.includes(v)) {
+      addBtn.textContent = '选中';
+      addBtn.classList.remove('primary');
+    } else {
+      addBtn.textContent = '新建';
+      addBtn.classList.add('primary');
+    }
   };
-  document.getElementById('dlg-add-btn').addEventListener('click', add);
-  input.addEventListener('keydown', e => { if (e.key === 'Enter') add(); });
-  renderChips();
+
+  const toggleMeetingTag = async (tag) => {
+    if (busy) return;
+    busy = true;
+    try {
+      const cur = (m.tags || []).slice();
+      const next = cur.includes(tag) ? cur.filter(s => s !== tag) : [...cur, tag];
+      await saveTags(m, next);
+      if (next.includes(tag) && !tagLibrary.includes(tag)) {
+        tagLibrary.push(tag);
+      }
+      renderAll();
+    } finally {
+      busy = false;
+    }
+  };
+
+  const removeFromLibrary = async (tag) => {
+    if (busy) return;
+    busy = true;
+    try {
+      const r = await fetch(`/api/tags?name=${encodeURIComponent(tag)}`, { method: 'DELETE' });
+      if (r.ok) {
+        const d = await r.json();
+        if (Array.isArray(d.tags)) tagLibrary = d.tags;
+        else tagLibrary = tagLibrary.filter(t => t !== tag);
+        if (d.counts) tagUsageCounts = d.counts;
+      }
+      renderAll();
+    } finally {
+      busy = false;
+    }
+  };
+
+  const renderAll = () => {
+    const cur = m.tags || [];
+    const box = document.getElementById('dlg-tags');
+    if (box) {
+      box.innerHTML = cur.length
+        ? cur.map(t => `<button class="tag-chip sm removable" type="button" data-tag="${escapeHtml(t)}" title="点击移除">${escapeHtml(t)}<span class="x" aria-hidden="true">×</span></button>`).join('')
+        : '<span class="he-empty">暂无标签，可从下方点选或输入新建</span>';
+      box.querySelectorAll('button.removable').forEach(btn => {
+        btn.addEventListener('click', () => toggleMeetingTag(btn.dataset.tag));
+      });
+    }
+
+    const pool = document.getElementById('dlg-tag-pool');
+    if (pool) {
+      const kw = input.value.trim().toLowerCase();
+      const { list, counts } = sortedLibraryTags();
+      const filtered = kw ? list.filter(t => t.toLowerCase().includes(kw)) : list;
+      if (filtered.length) {
+        pool.innerHTML = filtered.map(t => {
+          const selected = cur.includes(t);
+          const cnt = counts[t] || 0;
+          if (manageMode) {
+            return `<button class="tag-chip sm pool manage-del" type="button" data-tag="${escapeHtml(t)}" title="从标签库删除「${escapeHtml(t)}」">${escapeHtml(t)}<span class="x" aria-hidden="true">×</span></button>`;
+          }
+          const check = selected ? '<span class="tag-check" aria-hidden="true">✓</span>' : '';
+          const cntHtml = cnt > 0 ? `<span class="tag-cnt">${cnt}</span>` : '';
+          return `<button class="tag-chip sm pool${selected ? ' active' : ''}" type="button" aria-pressed="${selected}" data-tag="${escapeHtml(t)}">${check}${escapeHtml(t)}${cntHtml}</button>`;
+        }).join('');
+        pool.querySelectorAll('button.pool').forEach(btn => {
+          btn.addEventListener('click', () => {
+            const t = btn.dataset.tag;
+            if (manageMode) removeFromLibrary(t);
+            else toggleMeetingTag(t);
+          });
+        });
+      } else if (kw) {
+        pool.innerHTML = `<span class="he-empty">标签库中暂无「${escapeHtml(input.value.trim())}」，按回车或点击「新建」即可创建并添加到本会议</span>`;
+      } else {
+        pool.innerHTML = '<span class="he-empty">标签库为空，可在上方输入新建</span>';
+      }
+    }
+
+    manageBtn.textContent = manageMode ? '完成' : '整理';
+    manageBtn.classList.toggle('active', manageMode);
+    libTitle.textContent = manageMode
+      ? '整理标签库（点击移除不再需要的备选标签）'
+      : '可选标签（单击选中，高频优先）';
+    updateActionBtn();
+  };
+
+  const submitInput = async () => {
+    const v = input.value.trim();
+    if (!v || busy) return;
+    if ((m.tags || []).includes(v)) {
+      input.value = '';
+      renderAll();
+      return;
+    }
+    await toggleMeetingTag(v);
+    input.value = '';
+    renderAll();
+    input.focus();
+  };
+
+  addBtn.addEventListener('click', submitInput);
+  input.addEventListener('input', renderAll);
+  input.addEventListener('keydown', e => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      submitInput();
+    }
+  });
+  manageBtn.addEventListener('click', () => {
+    manageMode = !manageMode;
+    renderAll();
+  });
+
+  // 先用缓存 + 已有会议标签立即渲染，再异步拉取持久标签库同步
+  if (!tagLibrary.length) {
+    tagLibrary = allTagList();
+  }
+  renderAll();
   openModal(dlgModal, { focus: '#dlg-input', onEsc: closeDlg });
+  fetchTagLibrary().then(() => {
+    if (!dlgModal.classList.contains('hidden')) renderAll();
+  });
 }
 
 async function saveTags(m, tags) {

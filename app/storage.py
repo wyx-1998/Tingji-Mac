@@ -16,6 +16,9 @@ DATA_DIR = Path("data")
 
 _meta_locks_guard = threading.Lock()
 _meta_locks: dict[str, threading.RLock] = {}
+_tag_lib_lock = threading.Lock()
+
+DEFAULT_TAGS = ["周会", "需求评审", "项目对齐", "客户沟通", "复盘"]
 
 
 def _meta_lock(meeting_id: str) -> threading.RLock:
@@ -348,6 +351,92 @@ def save_templates(templates: list) -> None:
         DATA_DIR / "templates.json",
         json.dumps(templates, ensure_ascii=False, indent=2),
     )
+
+
+def _normalize_tags(raw) -> list[str]:
+    out: list[str] = []
+    if not isinstance(raw, list):
+        return out
+    for item in raw:
+        s = str(item or "").strip()[:20]
+        if s and s not in out:
+            out.append(s)
+    return out
+
+
+def load_tag_library() -> list[str]:
+    """Load persistent tag library from data/tags.json.
+
+    On first access when tags.json does not exist yet, seed it with existing
+    meeting tags plus DEFAULT_TAGS so users immediately get selectable presets
+    and keep any historical tags they already created.
+    """
+    with _tag_lib_lock:
+        path = DATA_DIR / "tags.json"
+        if path.exists():
+            data = _read_json(path)
+            if isinstance(data, list):
+                return _normalize_tags(data)
+        seed: list[str] = []
+        for m in list_meetings():
+            for t in (m.get("tags") or []):
+                s = str(t or "").strip()[:20]
+                if s and s not in seed:
+                    seed.append(s)
+        for t in DEFAULT_TAGS:
+            if t not in seed:
+                seed.append(t)
+        try:
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            _atomic_write_text(path, json.dumps(seed, ensure_ascii=False, indent=2))
+        except Exception:
+            pass
+        return seed
+
+
+def save_tag_library(tags: list[str]) -> list[str]:
+    cleaned = _normalize_tags(tags)
+    with _tag_lib_lock:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        _atomic_write_text(
+            DATA_DIR / "tags.json",
+            json.dumps(cleaned, ensure_ascii=False, indent=2),
+        )
+    return cleaned
+
+
+def add_tags_to_library(new_tags: list[str]) -> list[str]:
+    additions = _normalize_tags(new_tags)
+    if not additions:
+        return load_tag_library()
+    cur = load_tag_library()
+    changed = False
+    for t in additions:
+        if t not in cur:
+            cur.append(t)
+            changed = True
+    if changed:
+        return save_tag_library(cur)
+    return cur
+
+
+def remove_tag_from_library(tag: str) -> list[str]:
+    target = str(tag or "").strip()[:20]
+    cur = load_tag_library()
+    if not target or target not in cur:
+        return cur
+    updated = [t for t in cur if t != target]
+    return save_tag_library(updated)
+
+
+def tag_usage_counts() -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for m in list_meetings():
+        for t in (m.get("tags") or []):
+            s = str(t or "").strip()[:20]
+            if s:
+                counts[s] = counts.get(s, 0) + 1
+    return counts
 
 
 def update_meta(meeting_id: str, **fields) -> None:

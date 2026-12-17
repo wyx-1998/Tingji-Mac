@@ -86,7 +86,7 @@ public partial class App : System.Windows.Application
 
     private void OpenLive()
     {
-        _mainWindow.Open(_manager.Endpoint.LiveUrl, MainWindowMode.Companion);
+        _mainWindow.Open(_manager.Endpoint.LiveAutoStartUrl, MainWindowMode.Companion);
     }
 
     private void OpenHome()

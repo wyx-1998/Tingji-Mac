@@ -45,6 +45,10 @@ struct ServerEndpoint {
     var liveURL: URL {
         URL(string: "\(scheme)://\(openHost):\(port)/live")!
     }
+
+    var liveAutoStartURL: URL {
+        URL(string: "\(scheme)://\(openHost):\(port)/live?autostart=1")!
+    }
 }
 
 @MainActor
@@ -503,7 +507,18 @@ final class TingjiMainWindowController: NSObject, NSWindowDelegate, WKNavigation
         win.makeKeyAndOrderFront(nil)
 
         if manager.state.isRunning {
-            load(url: url)
+            let wantsAutoLive = url.path.hasPrefix("/live") && (url.query?.contains("autostart=1") == true)
+            if wantsAutoLive, let wv = webView, let curPath = wv.url?.path, curPath.hasPrefix("/live") {
+                // 若当前已在实时页：录音中仅前置窗口不打断，空闲则直接触发开录避免重载闪烁
+                wv.evaluateJavaScript("window.__yajiTriggerAutoStart ? window.__yajiTriggerAutoStart() : 'reload'") { [weak self] res, _ in
+                    if let status = res as? String, status == "already_recording" || status == "started" {
+                        return
+                    }
+                    self?.load(url: url)
+                }
+            } else {
+                load(url: url)
+            }
         } else {
             showStartingPlaceholder()
             manager.startService { [weak self] in
@@ -1441,7 +1456,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             },
             onOpenLive: { [weak self] in
                 guard let self = self else { return }
-                self.mainWindowController.open(url: self.manager.endpoint.liveURL, mode: .companion)
+                self.mainWindowController.open(url: self.manager.endpoint.liveAutoStartURL, mode: .companion)
             },
             onTogglePlacement: { [weak self] in
                 guard let self = self else { return }
@@ -1668,7 +1683,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc private func menuOpenLive() {
-        mainWindowController.open(url: manager.endpoint.liveURL, mode: .companion)
+        mainWindowController.open(url: manager.endpoint.liveAutoStartURL, mode: .companion)
     }
 
     @objc private func menuOpenExternalBrowser() {

@@ -132,10 +132,25 @@ public partial class MainWebWindow : Window
 
         if (_manager.State.IsRunning)
         {
+            bool wantsAutoLive = url.Contains("/live", StringComparison.OrdinalIgnoreCase)
+                && url.Contains("autostart=1", StringComparison.OrdinalIgnoreCase);
+            var curSource = WebView.CoreWebView2?.Source ?? "";
+            if (wantsAutoLive && curSource.Contains("/live", StringComparison.OrdinalIgnoreCase))
+            {
+                try
+                {
+                    var raw = await WebView.CoreWebView2!.ExecuteScriptAsync(
+                        "window.__yajiTriggerAutoStart ? window.__yajiTriggerAutoStart() : 'reload'"
+                    );
+                    if (raw is "\"already_recording\"" or "\"started\"")
+                    {
+                        return;
+                    }
+                }
+                catch { }
+            }
             NavigateTo(url);
-        }
-        else
-        {
+        } else {
             _pendingUrl = url;
             ShowStartingPlaceholder();
             _manager.StartService(() =>
