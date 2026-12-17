@@ -44,7 +44,8 @@ if install_dns_hosts():
 BASE_DIR = Path(__file__).resolve().parent.parent
 STATIC_DIR = BASE_DIR / "static"
 
-CONFIG_PATH = Path("config.yaml")
+_ENV_CONFIG = os.environ.get("YAJI_CONFIG", "").strip()
+CONFIG_PATH = Path(_ENV_CONFIG).expanduser().resolve() if _ENV_CONFIG else Path("config.yaml")
 _EXAMPLE_CONFIG_PATH = BASE_DIR / "config.yaml.example"
 if CONFIG_PATH.exists():
     config: Config = load_config(str(CONFIG_PATH))
@@ -348,12 +349,12 @@ async def migrate_data(payload: dict):
 def _update_config_yaml(mutator):
     """§7: 四个 _persist_* 的公共骨架——读 config.yaml → mutator(raw) 原地改 → safe_dump 回写。
     减少重复与写穿风险；返回是否真的写了（config.yaml 不存在时跳过）。"""
-    p = Path("config.yaml")
+    p = Path(CONFIG_PATH)
     if not p.exists():
         return
-    raw = yaml.safe_load(p.read_text()) or {}
+    raw = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
     mutator(raw)
-    p.write_text(yaml.safe_dump(raw, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    storage._atomic_write_text(p, yaml.safe_dump(raw, allow_unicode=True, sort_keys=False))
 
 
 def _persist_storage(data_dir: str | None = None, onboarded: bool | None = None) -> None:
@@ -736,6 +737,7 @@ def _mcp_python_path(project_dir: Path) -> str:
     for cand in (
         project_dir / ".venv" / "bin" / "python",
         project_dir / ".venv" / "Scripts" / "python.exe",
+        project_dir / "python" / "python.exe",
     ):
         if cand.exists():
             return str(cand)

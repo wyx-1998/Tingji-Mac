@@ -3,48 +3,20 @@ name: Windows CI & Desktop Build
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Installer version string"
+        default: "0.7.0"
+        required: false
+
+permissions:
+  contents: write
 
 jobs:
-  build-windows-desktop:
-    name: Build YajiMeeting.exe (win-x64)
-    runs-on: windows-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup .NET 8 SDK
-        uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: "8.0.x"
-
-      - name: Restore & Publish single-file win-x64 desktop app
-        shell: pwsh
-        run: |
-          dotnet publish windows-widget/YajiMeeting.csproj `
-            -c Release `
-            -r win-x64 `
-            --self-contained true `
-            -p:PublishSingleFile=true `
-            -p:IncludeNativeLibrariesForSelfExtract=true `
-            -p:EnableCompressionInSingleFile=true `
-            -o dist/YajiMeeting
-
-      - name: Verify executable produced
-        shell: pwsh
-        run: |
-          $exe = Get-Item dist/YajiMeeting/YajiMeeting.exe
-          Write-Host "Built $($exe.FullName) ($([math]::Round($exe.Length / 1MB, 2)) MB)"
-
-      - name: Upload YajiMeeting-win-x64 artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: YajiMeeting-win-x64
-          path: dist/YajiMeeting/
-          retention-days: 30
-
   test-backend-windows:
     name: Python Backend & Frontend Checks (Windows)
     runs-on: windows-latest
@@ -73,3 +45,57 @@ jobs:
           foreach ($f in Get-ChildItem static\*.js | Where-Object { $_.Name -ne "marked.min.js" }) {
             node --check $f.FullName
           }
+
+  build-windows-installer:
+    name: Build All-in-One Installer YajiMeeting-Setup.exe (win-x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Package YajiMeeting-Setup.exe (Desktop + Python + FunASR + ffmpeg)
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ver = "${{ github.event.inputs.version }}"
+          if (-not $ver) {
+            if ("${{ github.ref_type }}" -eq "tag") {
+              $ver = "${{ github.ref_name }}".TrimStart("v")
+            } else {
+              $ver = "0.7.0"
+            }
+          }
+          powershell -ExecutionPolicy Bypass -File .\scripts\windows\package_installer.ps1 -Version $ver
+
+      - name: Upload YajiMeeting-Setup-win-x64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: YajiMeeting-Setup-win-x64
+          path: dist/installer/YajiMeeting-Setup-*.exe
+          retention-days: 30
+
+      - name: Upload standalone YajiMeeting.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: YajiMeeting-win-x64
+          path: dist/stage/YajiMeeting.exe
+          retention-days: 30
+
+      - name: Publish GitHub Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $exe = Get-ChildItem dist/installer/YajiMeeting-Setup-*.exe | Select-Object -First 1
+          gh release create $tag $exe.FullName `
+            --title "伢记 $tag (Windows 一键安装包)" `
+            --notes "Windows 10/11 64 位完整一键安装包：内置 WPF+WebView2 桌面小组件、WASAPI 双路系统内录、独立 Python 3.11 + FunASR + PyTorch CPU 后端与 ffmpeg，免管理员权限安装，双击即用（首次转写自动下载离线语音模型）。" `
+            --latest

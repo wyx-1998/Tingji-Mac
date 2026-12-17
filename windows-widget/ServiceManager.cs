@@ -33,6 +33,9 @@ public sealed record ServerEndpoint(string Scheme, string Host, int Port)
 public sealed class ServiceManager : IDisposable
 {
     public string ProjectDir { get; }
+    public bool IsInstalledMode { get; }
+    public string UserHomeDir { get; }
+    public string ConfigFilePath { get; }
     public ServiceState State { get; private set; } = new(ServiceStatusKind.Stopped);
     public ServerEndpoint Endpoint { get; private set; }
     public string? LastMessage { get; private set; }
@@ -46,13 +49,58 @@ public sealed class ServiceManager : IDisposable
     public ServiceManager(string projectDir)
     {
         ProjectDir = projectDir;
-        Endpoint = ReadEndpoint(projectDir);
+        UserHomeDir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "YajiMeeting"
+        );
+        IsInstalledMode = File.Exists(Path.Combine(projectDir, "python", "python.exe"))
+            && !Directory.Exists(Path.Combine(projectDir, ".git"));
+        ConfigFilePath = IsInstalledMode
+            ? Path.Combine(UserHomeDir, "config.yaml")
+            : Path.Combine(projectDir, "config.yaml");
+
+        if (IsInstalledMode)
+        {
+            EnsureInstalledUserConfig();
+        }
+
+        Endpoint = ReadEndpoint(ConfigFilePath);
         RefreshStatus();
         _pollTimer = new System.Threading.Timer(_ => RefreshStatus(), null, TimeSpan.FromSeconds(2.5), TimeSpan.FromSeconds(2.5));
     }
 
-    private string PidFilePath => Path.Combine(ProjectDir, "logs", "tingji.pid");
-    private string LogFilePath => Path.Combine(ProjectDir, "logs", "tingji.out");
+    private string LogsDir => IsInstalledMode
+        ? Path.Combine(UserHomeDir, "logs")
+        : Path.Combine(ProjectDir, "logs");
+
+    private string PidFilePath => Path.Combine(LogsDir, "tingji.pid");
+    private string LogFilePath => Path.Combine(LogsDir, "tingji.out");
+
+    private void EnsureInstalledUserConfig()
+    {
+        try
+        {
+            Directory.CreateDirectory(UserHomeDir);
+            Directory.CreateDirectory(Path.Combine(UserHomeDir, "data"));
+            Directory.CreateDirectory(Path.Combine(UserHomeDir, "models"));
+            Directory.CreateDirectory(LogsDir);
+
+            if (File.Exists(ConfigFilePath)) return;
+            var examplePath = Path.Combine(ProjectDir, "config.yaml.example");
+            if (!File.Exists(examplePath)) return;
+
+            var text = File.ReadAllText(examplePath, Encoding.UTF8);
+            var dataDirYaml = Path.Combine(UserHomeDir, "data").Replace("\\", "/");
+            var modelsDirYaml = Path.Combine(UserHomeDir, "models").Replace("\\", "/");
+            text = Regex.Replace(text, @"(?m)^(\s+data_dir:\s*).*$", $"$1\"{dataDirYaml}\"");
+            text = Regex.Replace(text, @"(?m)^(\s+cache_dir:\s*).*$", $"$1\"{modelsDirYaml}\"");
+            File.WriteAllText(ConfigFilePath, text, Encoding.UTF8);
+        }
+        catch
+        {
+            // Backend will still fall back to config.yaml.example if needed
+        }
+    }
 
     private string? ResolvePythonExecutable()
     {
@@ -87,7 +135,7 @@ public sealed class ServiceManager : IDisposable
     public void RefreshStatus()
     {
         if (_disposed || State.IsBusy) return;
-        Endpoint = ReadEndpoint(ProjectDir);
+        Endpoint = ReadEndpoint(ConfigFilePath);
 
         var pid = ReadRunningPid();
         if (pid.HasValue)
@@ -118,7 +166,7 @@ public sealed class ServiceManager : IDisposable
     public void StartService(Action? onReady = null)
     {
         if (_disposed || State.IsBusy) return;
-        Endpoint = ReadEndpoint(ProjectDir);
+        Endpoint = ReadEndpoint(ConfigFilePath);
 
         var existingPid = ReadRunningPid();
         if (existingPid.HasValue || IsPortListening(Endpoint.Port))
@@ -144,19 +192,19 @@ public sealed class ServiceManager : IDisposable
 
             try
             {
-                var logsDir = Path.Combine(ProjectDir, "logs");
-                Directory.CreateDirectory(logsDir);
+                Directory.CreateDirectory(LogsDir);
 
                 var args = new StringBuilder();
                 args.Append("-m uvicorn app.main:app");
                 args.Append($" --host {Endpoint.Host} --port {Endpoint.Port}");
 
                 // Pass SSL cert/key if configured in config.yaml
-                var (sslEnabled, certPath, keyPath) = ReadSslConfig(ProjectDir);
+                var (sslEnabled, certPath, keyPath) = ReadSslConfig(ConfigFilePath);
                 if (sslEnabled && !string.IsNullOrEmpty(certPath) && !string.IsNullOrEmpty(keyPath))
                 {
-                    var absCert = Path.IsPathRooted(certPath) ? certPath : Path.Combine(ProjectDir, certPath);
-                    var absKey = Path.IsPathRooted(keyPath) ? keyPath : Path.Combine(ProjectDir, keyPath);
+                    var certBase = IsInstalledMode ? UserHomeDir : ProjectDir;
+                    var absCert = Path.IsPathRooted(certPath) ? certPath : Path.Combine(certBase, certPath);
+                    var absKey = Path.IsPathRooted(keyPath) ? keyPath : Path.Combine(certBase, keyPath);
                     if (File.Exists(absCert) && File.Exists(absKey))
                     {
                         args.Append($" --ssl-certfile \"{absCert}\" --ssl-keyfile \"{absKey}\"");
@@ -177,6 +225,11 @@ public sealed class ServiceManager : IDisposable
                 };
                 psi.Environment["PYTHONUTF8"] = "1";
                 psi.Environment["PYTHONIOENCODING"] = "utf-8";
+                psi.Environment["PYTHONNOUSERSITE"] = "1";
+                if (IsInstalledMode)
+                {
+                    psi.Environment["YAJI_CONFIG"] = ConfigFilePath;
+                }
 
                 // Prepend bundled bin/ folder so ffmpeg.exe is discovered automatically
                 var binDir = Path.Combine(ProjectDir, "bin");
@@ -322,7 +375,9 @@ public sealed class ServiceManager : IDisposable
     {
         try
         {
-            Process.Start(new ProcessStartInfo("explorer.exe", $"\"{ProjectDir}\"") { UseShellExecute = true });
+            var dir = IsInstalledMode ? UserHomeDir : ProjectDir;
+            Directory.CreateDirectory(dir);
+            Process.Start(new ProcessStartInfo("explorer.exe", $"\"{dir}\"") { UseShellExecute = true });
         }
         catch { }
     }
@@ -422,9 +477,16 @@ public sealed class ServiceManager : IDisposable
             ?? Environment.GetEnvironmentVariable("TINGJI_PROJECT_DIR");
         if (LooksLikeProject(env)) return Path.GetFullPath(env!);
 
+        // Installed bundle always owns its adjacent app/ + python/ runtime
+        var baseDir = AppContext.BaseDirectory;
+        if (LooksLikeProject(baseDir) && File.Exists(Path.Combine(baseDir, "python", "python.exe")))
+        {
+            return Path.GetFullPath(baseDir);
+        }
+
         if (LooksLikeProject(savedDir)) return Path.GetFullPath(savedDir!);
 
-        var dir = AppContext.BaseDirectory;
+        var dir = baseDir;
         for (int i = 0; i < 6 && !string.IsNullOrEmpty(dir); i++)
         {
             if (LooksLikeProject(dir)) return Path.GetFullPath(dir);
@@ -437,17 +499,16 @@ public sealed class ServiceManager : IDisposable
         return AppContext.BaseDirectory;
     }
 
-    private static ServerEndpoint ReadEndpoint(string projectDir)
+    private static ServerEndpoint ReadEndpoint(string configPath)
     {
         string host = "0.0.0.0";
         int port = 8000;
         bool sslEnabled = false;
         try
         {
-            var cfgPath = Path.Combine(projectDir, "config.yaml");
-            if (File.Exists(cfgPath))
+            if (File.Exists(configPath))
             {
-                var text = File.ReadAllText(cfgPath);
+                var text = File.ReadAllText(configPath);
                 var serverBlock = ExtractSection(text, "server");
                 if (!string.IsNullOrEmpty(serverBlock))
                 {
@@ -472,13 +533,12 @@ public sealed class ServiceManager : IDisposable
         return new ServerEndpoint(sslEnabled ? "https" : "http", host, port);
     }
 
-    private static (bool enabled, string? cert, string? key) ReadSslConfig(string projectDir)
+    private static (bool enabled, string? cert, string? key) ReadSslConfig(string configPath)
     {
         try
         {
-            var cfgPath = Path.Combine(projectDir, "config.yaml");
-            if (!File.Exists(cfgPath)) return (false, null, null);
-            var serverBlock = ExtractSection(File.ReadAllText(cfgPath), "server");
+            if (!File.Exists(configPath)) return (false, null, null);
+            var serverBlock = ExtractSection(File.ReadAllText(configPath), "server");
             if (string.IsNullOrEmpty(serverBlock)) return (false, null, null);
             var sslBlock = Regex.Match(serverBlock, @"(?ms)^\s+ssl:\s*\r?\n((?:\s{4,}.*\r?\n?)*)");
             if (!sslBlock.Success) return (false, null, null);
