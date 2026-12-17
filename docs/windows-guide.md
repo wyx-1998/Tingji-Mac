@@ -33,10 +33,10 @@ powershell -ExecutionPolicy Bypass -File .\scripts\windows\setup.ps1 -Cuda cu124
 
 ## 二、获取或编译 Windows 桌面客户端（`YajiMeeting.exe`）
 
-### 方式 A：通过 GitHub Actions 云端自动编译绿色包（无需在本机装 .NET SDK）
-1. 仓库已提供现成的 Windows CI/打包模板：[scripts/windows/github-actions-windows.yml](../scripts/windows/github-actions-windows.yml)。
-2. 将该文件启用到 `.github/workflows/windows.yml`（在 GitHub 网页端新建 workflow 粘贴，或本机给 GitHub token 授予 `workflow` 权限后推送）即可自动在 `windows-latest` 上跑测试并打包。
-3. 在 GitHub 页面的 **Actions → Windows CI & Desktop Build** 下载 Artifact **`YajiMeeting-win-x64`**，解压 `YajiMeeting.exe` 到项目的 `dist\YajiMeeting\` 目录，双击即可运行。
+### 方式 A：直接下载 GitHub Actions 云端自动编译的绿色包（无需在本机装 .NET SDK）
+1. 打开仓库 GitHub 页面的 **Actions → Windows CI & Desktop Build**（工作流定义见 [.github/workflows/windows.yml](../.github/workflows/windows.yml)）。
+2. 点最新一次成功构建，下载 Artifact **`YajiMeeting-win-x64`**。
+3. 解压 `YajiMeeting.exe` 到项目的 `dist\YajiMeeting\` 目录（或任意位置并设置环境变量 `YAJI_PROJECT_DIR` 指向项目目录），双击即可运行。
 
 ### 方式 B：在 Windows 本机自行编译
 1. 安装 .NET 8 SDK：`winget install Microsoft.DotNet.SDK.8`

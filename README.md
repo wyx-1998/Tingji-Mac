@@ -23,7 +23,7 @@
 > powershell -ExecutionPolicy Bypass -File .\scripts\windows\setup.ps1
 > powershell -ExecutionPolicy Bypass -File .\scripts\windows\build_widget.ps1 -Launch
 > ```
-> 详见 [Windows 原生桌面版指南](docs/windows-guide.md)（仓库亦附带 GitHub Actions 云端打包模板 `scripts/windows/github-actions-windows.yml`）。
+> 详见 [Windows 原生桌面版指南](docs/windows-guide.md)（也可直接从 GitHub Actions 下载云端自动编译的 `YajiMeeting-win-x64` 绿色包）。
 >
 > **跨平台支持**：
 > - ✅ **macOS**：原生桌面小组件 + 无壳伴生窗 + `ScreenCaptureKit` 系统声/麦双路内录（`macos-widget/`）
