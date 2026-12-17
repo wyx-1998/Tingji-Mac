@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     从 ModelScope 预下载 FunASR 所需的 4 个本地离线模型（Windows PowerShell 版）。
 #>

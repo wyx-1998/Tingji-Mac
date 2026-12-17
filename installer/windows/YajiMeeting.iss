@@ -1,4 +1,4 @@
-; 伢记 · 小伢儿的会议助手 (yaji-meeting) Windows 一键安装脚本 (Inno Setup 6)
+﻿; 伢记 · 小伢儿的会议助手 (yaji-meeting) Windows 一键安装脚本 (Inno Setup 6)
 ; 免管理员权限安装至 %LOCALAPPDATA%\Programs\YajiMeeting
 ; 用户会议数据、模型与配置保存在 %LOCALAPPDATA%\YajiMeeting（升级或卸载不会丢失）
 

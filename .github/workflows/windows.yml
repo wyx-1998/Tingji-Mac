@@ -71,7 +71,7 @@ jobs:
               $ver = "0.7.0"
             }
           }
-          powershell -ExecutionPolicy Bypass -File .\scripts\windows\package_installer.ps1 -Version $ver
+          pwsh -File .\scripts\windows\package_installer.ps1 -Version $ver
 
       - name: Upload YajiMeeting-Setup-win-x64 artifact
         uses: actions/upload-artifact@v4

@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     构建完整的 Windows 一键安装包 YajiMeeting-Setup-<version>-win-x64.exe：
     - YajiMeeting.exe (WPF + WebView2 + WASAPI 双路系统内录桌面端)
@@ -84,11 +84,14 @@ if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
     $env:Path = "$env:USERPROFILE\.local\bin;$env:USERPROFILE\.cargo\bin;$env:Path"
 }
 
+$writeConstraintPy = 'import sys, torch, torchaudio; open(sys.argv[1], "w", encoding="utf-8").write(f"torch=={torch.__version__}\ntorchaudio=={torchaudio.__version__}\n")'
+$torchConstraint = Join-Path $DownloadCache "torch-constraints.txt"
+
 if (Get-Command uv -ErrorAction SilentlyContinue) {
     uv pip install --python $StagePy --index-url https://download.pytorch.org/whl/cpu "torch>=2.2,<2.7" "torchaudio>=2.2,<2.7"
     if ($LASTEXITCODE -ne 0) { throw "安装 PyTorch CPU 失败" }
-    $torchConstraint = Join-Path $DownloadCache "torch-constraints.txt"
-    & $StagePy -c "import torch, torchaudio; open(r'$torchConstraint', 'w', encoding='utf-8').write(f'torch=={torch.__version__}\ntorchaudio=={torchaudio.__version__}\n')"
+    & $StagePy -c $writeConstraintPy $torchConstraint
+    if ($LASTEXITCODE -ne 0) { throw "生成 PyTorch 版本约束失败" }
     uv pip install --python $StagePy `
         --extra-index-url https://download.pytorch.org/whl/cpu `
         --index-strategy unsafe-best-match `
@@ -107,8 +110,8 @@ if (Get-Command uv -ErrorAction SilentlyContinue) {
 } else {
     & $StagePy -m pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu "torch>=2.2,<2.7" "torchaudio>=2.2,<2.7"
     if ($LASTEXITCODE -ne 0) { throw "安装 PyTorch CPU 失败" }
-    $torchConstraint = Join-Path $DownloadCache "torch-constraints.txt"
-    & $StagePy -c "import torch, torchaudio; open(r'$torchConstraint', 'w', encoding='utf-8').write(f'torch=={torch.__version__}\ntorchaudio=={torchaudio.__version__}\n')"
+    & $StagePy -c $writeConstraintPy $torchConstraint
+    if ($LASTEXITCODE -ne 0) { throw "生成 PyTorch 版本约束失败" }
     & $StagePy -m pip install --no-cache-dir `
         --extra-index-url https://download.pytorch.org/whl/cpu `
         -c $torchConstraint `

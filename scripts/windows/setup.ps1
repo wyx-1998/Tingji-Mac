@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     一键初始化「伢记 · 小伢儿的会议助手」Windows 本地运行环境（Python 虚拟环境、依赖、ffmpeg 检查与模型下载）。
 .EXAMPLE

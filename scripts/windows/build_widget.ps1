@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     编译打包 Windows 原生桌面伴生端（YajiMeeting.exe，WPF + WebView2 + WASAPI 双路内录）。
 .EXAMPLE
