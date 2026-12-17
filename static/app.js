@@ -190,6 +190,7 @@ async function uploadOne(item) {
     item.status = 'processing';
     setRowStatus(item);
     pollTask(item);
+    loadHistory();
   } catch (e) {
     item.status = 'error'; item._msg = e.message;
     setRowStatus(item);
@@ -240,19 +241,57 @@ let allMeetings = [];
 let historyLoadedOnce = false;
 let historyLoadError = '';
 const activeTags = new Set();
-// §7: 用 common.js 的 isProcessingStatus（含 live_recording），不再各文件各写一份。
-const isFinished = s => !isProcessingStatus(s);
+let historyTimer = null;
+let historyRequest = 0;
+let historyPollFails = 0;
 
-async function loadHistory() {
+function scheduleHistoryPoll() {
+  clearTimeout(historyTimer);
+  if (document.hidden || !allMeetings.some(m => isProcessingStatus(m.status))) return;
+  const delay = Math.min(3000 * (2 ** historyPollFails), 30000);
+  historyTimer = setTimeout(() => loadHistory({ progressOnly: true }), delay);
+}
+
+// 轮询只更新处理进度，保留行节点、焦点和正在编辑的标题与标签。
+function updateHistoryProgress(data) {
+  const byId = new Map(data.map(m => [m.id, m]));
+  const rows = new Map([...historyList.querySelectorAll('li[data-id]')].map(li => [li.dataset.id, li]));
+  for (const m of allMeetings) {
+    const latest = byId.get(m.id);
+    if (!latest) continue;
+    if (!isProcessingStatus(m.status) && m.status === latest.status) continue;
+    for (const key of ['status', 'duration_ms', 'spk_count', 'summary_ready', 'live_minutes_draft', 'polish_progress']) {
+      m[key] = latest[key];
+    }
+    const row = rows.get(m.id);
+    if (row) updateRowStatus(row, m);
+  }
+  // 其他窗口删除正在处理的会议后，避免对已移除的行持续轮询。
+  if (allMeetings.some(m => !byId.has(m.id))) {
+    allMeetings = allMeetings.filter(m => byId.has(m.id));
+    renderTagFilter();
+    renderHistory();
+  }
+}
+
+async function loadHistory({ progressOnly = false } = {}) {
+  clearTimeout(historyTimer);
+  const request = ++historyRequest;
   if (!historyLoadedOnce) {
     historyList.innerHTML = '<li class="empty">正在加载会议列表…</li>';
   }
   try {
-    const r = await fetch('/api/meetings');
+    const r = await fetch('/api/meetings', { cache: 'no-store', signal: AbortSignal.timeout?.(15000) });
     const data = await r.json().catch(() => null);
+    if (request !== historyRequest) return;
     if (!r.ok || !Array.isArray(data)) {
       const detail = (data && data.detail) ? data.detail : `HTTP ${r.status}`;
       throw new Error(detail);
+    }
+    historyPollFails = 0;
+    if (progressOnly) {
+      updateHistoryProgress(data);
+      return;
     }
     allMeetings = data;
     historyLoadedOnce = true;
@@ -260,6 +299,12 @@ async function loadHistory() {
     renderTagFilter();
     renderHistory();
   } catch (e) {
+    if (request !== historyRequest) return;
+    if (progressOnly) {
+      historyPollFails = Math.min(historyPollFails + 1, 4);
+      if (historyPollFails === 2) showToast('进度更新暂时中断，正在重试', 'error');
+      return;
+    }
     historyLoadError = e.message || '网络异常';
     if (!historyLoadedOnce || !allMeetings.length) {
       historyList.innerHTML = `<li class="empty"><span>会议列表加载失败（${escapeHtml(historyLoadError)}）</span><button id="history-retry-btn" class="mini primary" type="button">重新加载</button></li>`;
@@ -268,6 +313,8 @@ async function loadHistory() {
     } else {
       showToast('刷新会议列表失败：' + historyLoadError, 'error');
     }
+  } finally {
+    if (request === historyRequest) scheduleHistoryPoll();
   }
 }
 
@@ -363,6 +410,22 @@ function renderHistory() {
   for (const m of items) historyList.appendChild(buildRow(m));
 }
 
+function updateRowStatus(row, m) {
+  const { label, detail, style } = meetingStatus(m);
+  const badge = row.querySelector('.status-badge');
+  const note = row.querySelector('.history-progress');
+  if (badge.textContent !== label) badge.textContent = label;
+  badge.className = `badge status-badge status-${style}`;
+  if (note.textContent !== detail) note.textContent = detail;
+  note.classList.toggle('hidden', !detail);
+  const duration = row.querySelector('.duration');
+  const speakers = row.querySelector('.speaker-count');
+  const nextDuration = fmtDuration(m.duration_ms);
+  const nextSpeakers = `${m.spk_count || 0} 人`;
+  if (duration.textContent !== nextDuration) duration.textContent = nextDuration;
+  if (speakers.textContent !== nextSpeakers) speakers.textContent = nextSpeakers;
+}
+
 function buildRow(m) {
   const li = document.createElement('li');
   li.dataset.id = m.id;
@@ -379,18 +442,22 @@ function buildRow(m) {
         <a class="title" href="/m/${encodeURIComponent(m.id)}" title="${escapeHtml(m.title)}">${escapeHtml(m.title)}</a>
         ${sourceBadge}
       </div>
-      <div class="meta">${fmtDate(m.created_at)}<span class="sep">·</span>${fmtDuration(m.duration_ms)}<span class="sep">·</span>${m.spk_count} 人</div>
+      <div class="meta">${fmtDate(m.created_at)}<span class="sep">·</span><span class="duration"></span><span class="sep">·</span><span class="speaker-count"></span></div>
       <div class="htags ${tags.length ? '' : 'hidden'}">${tagsHtml}</div>
     </div>
     <div class="hside">
-      <span class="badge status-badge status-${escapeHtml(m.status)}">${escapeHtml(statusLabel(m.status))}</span>
+      <div class="history-status" aria-live="polite" aria-atomic="true">
+        <span class="status-badge"></span>
+        <span class="history-progress"></span>
+      </div>
       <div class="hactions">
-        ${isFinished(m.status) ? '<button class="mini hact" type="button" data-act="rename">改名</button>' : ''}
+        <button class="mini hact" type="button" data-act="rename">改名</button>
         <button class="mini hact" type="button" data-act="tags">标签</button>
         <button class="mini hact hact-del" type="button" data-act="delete">删除</button>
       </div>
     </div>
   `;
+  updateRowStatus(li, m);
   li.addEventListener('click', (e) => {
     if (e.target.closest('button, a')) return;
     location.href = `/m/${m.id}`;
@@ -421,7 +488,18 @@ function buildRow(m) {
   return li;
 }
 
-// --- 通用对话框（改名 / 标签 / 删除 / 回收站）：统一走 common.js 模态栈（H04/H05） ---
+async function openRename(m) {
+  const title = await renameMeetingDialog(m.id, m.title);
+  if (!title) return;
+  // 上传任务结束时列表可能已重新加载，按 ID 更新最新的行。
+  const current = allMeetings.find(item => item.id === m.id);
+  if (current) {
+    current.title = title;
+    renderHistory();
+  }
+}
+
+// --- 通用对话框（标签 / 删除 / 回收站）：统一走 common.js 模态栈（H04/H05） ---
 const dlgModal = document.getElementById('dlg-modal');
 const dlgTitle = document.getElementById('dlg-title');
 const dlgBody = document.getElementById('dlg-body');
@@ -439,31 +517,6 @@ function closeDlg() {
   }
 }
 dlgModal.addEventListener('click', e => { if (e.target === dlgModal) closeDlg(); });
-
-function openRename(m) {
-  dlgTitle.textContent = '重命名会议';
-  dlgBody.innerHTML = '<input id="dlg-input" type="text" maxlength="120">';
-  dlgActions.innerHTML = '<button id="dlg-cancel" type="button">取消</button><button id="dlg-ok" type="button" class="primary">保存</button>';
-  const input = document.getElementById('dlg-input');
-  input.value = m.title;
-  const ok = async () => {
-    const v = input.value.trim();
-    if (!v) { input.focus(); return; }
-    const r = await fetch(`/api/meetings/${m.id}/title`, {
-      method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title: v })
-    });
-    if (r.ok) {
-      m.title = v;
-      dlgDirty = true;
-      closeDlg();
-    }
-  };
-  document.getElementById('dlg-ok').addEventListener('click', ok);
-  document.getElementById('dlg-cancel').addEventListener('click', closeDlg);
-  input.addEventListener('keydown', e => { if (e.key === 'Enter') ok(); });
-  openModal(dlgModal, { focus: '#dlg-input', onEsc: closeDlg });
-  setTimeout(() => { input.select(); }, 10);
-}
 
 let tagLibrary = [];
 let tagUsageCounts = {};
@@ -1307,6 +1360,12 @@ document.getElementById('srv-save-btn').addEventListener('click', async () => {
 });
 
 loadHistory();
+// 返回时若浏览器复用了旧页面，重新读取在详情页修改过的标题。
+window.addEventListener('pageshow', e => { if (e.persisted) loadHistory(); });
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) clearTimeout(historyTimer);
+  else if (historyLoadedOnce) loadHistory({ progressOnly: true });
+});
 loadOnboard();
 if (new URLSearchParams(location.search).get('settings') === '1') {
   openSettings();

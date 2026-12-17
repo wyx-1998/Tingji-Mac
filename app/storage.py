@@ -8,6 +8,7 @@ import time
 import uuid
 import wave
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 
 log = logging.getLogger(__name__)
@@ -246,13 +247,17 @@ def list_meetings() -> list[dict]:
     return items
 
 
-def get_meeting(meeting_id: str) -> dict | None:
+def get_meeting_meta(meeting_id: str) -> dict | None:
     if not is_valid_meeting_id(meeting_id):
         return None
-    mdir = DATA_DIR / meeting_id
-    meta = _read_meta(mdir)
+    return _read_meta(DATA_DIR / meeting_id)
+
+
+def get_meeting(meeting_id: str) -> dict | None:
+    meta = get_meeting_meta(meeting_id)
     if not meta:
         return None
+    mdir = DATA_DIR / meeting_id
     return {
         "meta": meta,
         "raw": _read_json(mdir / "raw.json"),
@@ -273,8 +278,44 @@ def save_processed(meeting_id: str, md: str) -> None:
     _atomic_write_text(DATA_DIR / meeting_id / "processed.md", md)
 
 
+@lru_cache(maxsize=512)
+def _legacy_retained_count(path: Path, mtime_ns: int) -> int:
+    # 旧版每位说话人都可能带失败标记，同一分段只计一次。缓存数字，不缓存正文。
+    text = _read_text(path) or ""
+    if " [整理失败]" not in text:
+        return 0
+    return sum(bool(re.search(r"^## 说话人 .+ \[整理失败\]$", part, re.M))
+               for part in text.split("\n\n---\n\n"))
+
+
+def legacy_retained_count(meeting_id: str) -> int:
+    if not is_valid_meeting_id(meeting_id):
+        return 0
+    path = DATA_DIR / meeting_id / "processed.md"
+    try:
+        return _legacy_retained_count(path, path.stat().st_mtime_ns)
+    except (OSError, UnicodeError):
+        return 0
+
+
 def save_summary(meeting_id: str, md: str) -> None:
     _atomic_write_text(DATA_DIR / meeting_id / "summary.md", md)
+
+
+def has_final_summary(meta: dict) -> bool:
+    """只核对纪要文件，避免首页轮询时加载音频或整篇逐字稿。"""
+    mid = meta.get("id")
+    if not is_valid_meeting_id(mid) or meta.get("live_minutes_draft"):
+        return False
+    folder = DATA_DIR / mid
+    try:
+        if (_read_text(folder / "summary.md") or "").strip():
+            return True
+        structured = _read_json(folder / "summary.json")
+        return isinstance(structured, dict) and any(structured.get(k) for k in (
+            "summary", "key_points", "decisions", "action_items", "open_questions"))
+    except (OSError, UnicodeError):
+        return False
 
 
 def save_summary_json(meeting_id: str, data) -> None:

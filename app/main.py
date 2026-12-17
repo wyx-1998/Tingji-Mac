@@ -137,7 +137,7 @@ async def _auto_resume_interrupted_meetings() -> None:
             else:
                 log.info("auto-resuming interrupted LLM stage for %s (status=%s)", mid, status)
                 tid = tasks.register_task(mid)["task_id"]
-                asyncio.create_task(tasks.retry_llm(mid, config, task_id=tid))
+                asyncio.create_task(tasks.resume_llm(mid, config, task_id=tid))
     except asyncio.CancelledError:
         return
     except Exception as e:
@@ -292,9 +292,19 @@ async def task_status(task_id: str):
     return state
 
 
+def _meeting_status(meta: dict) -> dict:
+    if meta.get("status") in ("llm_polishing", "llm_topics"):
+        meta["summary_ready"] = storage.has_final_summary(meta)
+    elif meta.get("status") == "done" and not meta.get("polish_progress"):
+        retained = storage.legacy_retained_count(meta.get("id"))
+        if retained:
+            meta["polish_progress"] = {"retained": retained}
+    return meta
+
+
 @app.get("/api/meetings")
 async def list_meetings():
-    return storage.list_meetings()
+    return [_meeting_status(meta) for meta in storage.list_meetings()]
 
 
 @app.get("/api/info")
@@ -875,10 +885,17 @@ def _persist_server_config(host: str, port: int, idle_min: int, ssl=None) -> Non
 
 
 @app.get("/api/meetings/{meeting_id}")
-async def get_meeting(meeting_id: str):
+async def get_meeting(meeting_id: str, meta_only: bool = False):
+    # 详情页轮询时只读进度，长会议无需每隔几秒重传整篇逐字稿。
+    if meta_only:
+        meta = storage.get_meeting_meta(meeting_id)
+        if not meta:
+            raise HTTPException(404)
+        return {"meta": _meeting_status(meta)}
     data = storage.get_meeting(meeting_id)
     if data is None:
         raise HTTPException(404)
+    _meeting_status(data["meta"])
     return data
 
 
@@ -971,18 +988,10 @@ async def export(
 async def retry_llm(meeting_id: str, background_tasks: BackgroundTasks):
     if storage.get_meeting(meeting_id) is None:
         raise HTTPException(404)
-    active = tasks.get_active_task(
-        meeting_id, {"llm_polishing", "llm_summarizing", "llm_topics"}
-    )
-    if active is not None:
-        return {"task_id": active["task_id"], "reused": True}
-    state = tasks.register_task(meeting_id)
-    tasks.update(state["task_id"], status="llm_polishing", step="准备整理")
-    background_tasks.add_task(tasks.retry_llm, meeting_id, config, state["task_id"])
-    return {"task_id": state["task_id"]}
+    return _start_retry_llm(background_tasks, meeting_id)
 
 
-def _start_retry_llm(background_tasks: BackgroundTasks, meeting_id: str) -> str:
+def _start_retry_llm(background_tasks: BackgroundTasks, meeting_id: str, *, resume_stage: str | None = None) -> dict:
     """Register a task and run the LLM pipeline in the background.
 
     Running it inside the request handler meant a client disconnect cancelled
@@ -993,11 +1002,11 @@ def _start_retry_llm(background_tasks: BackgroundTasks, meeting_id: str) -> str:
         meeting_id, {"llm_polishing", "llm_summarizing", "llm_topics"}
     )
     if active is not None:
-        return active["task_id"]
-    state = tasks.register_task(meeting_id)
-    tasks.update(state["task_id"], status="llm_polishing", step="准备整理")
-    background_tasks.add_task(tasks.retry_llm, meeting_id, config, state["task_id"])
-    return state["task_id"]
+        return {"task_id": active["task_id"], "reused": True}
+    tid = tasks.register_task(meeting_id)["task_id"]
+    tasks.update(tid, status=resume_stage or "llm_summarizing", step="恢复任务" if resume_stage else "准备生成纪要")
+    background_tasks.add_task(tasks.resume_llm if resume_stage else tasks.retry_llm, meeting_id, config, tid)
+    return {"task_id": tid}
 
 
 @app.post("/api/meetings/{meeting_id}/resume")
@@ -1024,8 +1033,8 @@ async def resume_meeting(meeting_id: str, background_tasks: BackgroundTasks):
                 "task_id": state["task_id"], "status": status}
 
     if status in {"llm_polishing", "llm_summarizing", "llm_topics"}:
-        task_id = _start_retry_llm(background_tasks, meeting_id)
-        return {"ok": True, "action": "retry_llm", "task_id": task_id, "status": status}
+        task = _start_retry_llm(background_tasks, meeting_id, resume_stage=status)
+        return {"ok": True, "action": "retry_llm", "status": status, **task}
 
     if status == "error":
         if live_refinable:
@@ -1039,8 +1048,8 @@ async def resume_meeting(meeting_id: str, background_tasks: BackgroundTasks):
             background_tasks.add_task(tasks.run_pipeline, meeting_id, config, state["task_id"])
             return {"ok": True, "action": "run_pipeline", "task_id": state["task_id"], "status": status}
         # Otherwise retry LLM.
-        task_id = _start_retry_llm(background_tasks, meeting_id)
-        return {"ok": True, "action": "retry_llm", "task_id": task_id, "status": status}
+        task = _start_retry_llm(background_tasks, meeting_id)
+        return {"ok": True, "action": "retry_llm", "status": status, **task}
 
     if status == "live_recording":
         if live_wav_ready:

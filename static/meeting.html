@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title id="m-page-title">会议 · 伢记</title>
   <link rel="stylesheet" href="/static/style.css?v=34">
-  <link rel="stylesheet" href="/static/meeting.css?v=32">
+  <link rel="stylesheet" href="/static/meeting.css?v=35">
 </head>
 <body>
   <header class="top-chrome">
@@ -55,7 +55,9 @@
   <main class="meeting-main">
     <div class="meeting-meta">
       <div class="meeting-doc-title-row">
-        <h1 id="m-title" class="meeting-doc-h1">加载中…</h1>
+        <h1 class="meeting-doc-h1">
+          <button id="m-title" class="editable-title" type="button" aria-haspopup="dialog" disabled>加载中…</button>
+        </h1>
         <button id="m-title-expand" class="title-expand-btn hidden" type="button" aria-expanded="false" aria-label="查看完整标题" title="查看完整标题">…</button>
         <button id="copy-minutes-btn" class="copy-minutes-btn" type="button" disabled title="一键复制结构化纪要（不含个人笔记）">复制纪要</button>
       </div>
@@ -281,7 +283,7 @@
 
   <script src="/static/access.js?v=1"></script>
   <script src="/static/marked.min.js?v=1"></script>
-  <script src="/static/common.js?v=9"></script>
-  <script src="/static/meeting.js?v=41"></script>
+  <script src="/static/common.js?v=11"></script>
+  <script src="/static/meeting.js?v=46"></script>
 </body>
 </html>

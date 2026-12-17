@@ -25,11 +25,28 @@ header { flex-shrink: 0; }
   letter-spacing: -0.02em;
   line-height: 1.3;
   color: var(--ink);
+  min-width: 0;
+  flex: 1;
+}
+.editable-title {
+  display: block;
+  max-width: 100%;
+  font: inherit;
+  letter-spacing: inherit;
+  text-align: left;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  min-width: 0;
-  flex: 1;
+  background: transparent;
+  border: 0;
+  border-radius: 6px;
+  padding: 2px 6px;
+  margin-left: -6px;
+  transition: background var(--tx);
+}
+.editable-title:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }
 .title-expand-btn {
   flex: none;
@@ -971,6 +988,9 @@ mark.search-hit.current {
 
 /* 窄边栏伴生适配（≤ 760px） */
 @media (max-width: 760px) {
+  .meta-row { row-gap: 5px; }
+  .meta-row #m-meta { flex-basis: 100%; text-wrap: pretty; }
+  .meta-row .speaker-tools { margin-left: auto; }
   .meeting-meta { padding: 12px 14px 10px; }
   .meeting-sticky { padding: 8px 14px; gap: 7px; }
   .tabs { width: 100%; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); }

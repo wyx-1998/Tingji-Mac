@@ -22,7 +22,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import expect, sync_playwright
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from app import storage  # noqa: E402
@@ -50,6 +50,67 @@ def wait_server(timeout=20):
         except Exception:
             time.sleep(0.25)
     return False
+
+
+def check_meeting_rename(page, mid):
+    # 用中文 ID 走真实页面和请求，单测直接调接口无法发现路径被二次编码。
+    storage.update_meta(mid, status="live_recording")
+    page.goto(BASE)
+    row = page.locator(f'#history li[data-id="{mid}"]')
+    row.locator('[data-act="rename"]').click()
+    page.fill("#msg-input", "录音中的新标题")
+    page.press("#msg-input", "Enter")
+    expect(row.locator(".title")).to_have_text("录音中的新标题")
+    check("实时中可从首页改名且不改变状态", storage.get_meeting(mid)["meta"]["status"] == "live_recording")
+
+    row.locator(".title").click()
+    title = page.locator("#m-title")
+    expect(title).to_have_text("录音中的新标题")
+    title.click()
+    page.fill("#msg-input", "详情页的新标题")
+    # 后台刚好结束时，至少等到一次状态轮询返回，确认没有打断输入。
+    with page.expect_response(lambda r: r.url.endswith("/" + urllib.parse.quote(mid) + "?meta_only=true")):
+        storage.update_meta(mid, status="done")
+    expect(page.locator("#msg-input")).to_have_value("详情页的新标题")
+    page.click("#msg-ok")
+    expect(title).to_have_text("详情页的新标题")
+    expect(page).to_have_title("详情页的新标题 · 伢记")
+    check("详情页改名写回同一场会议", storage.get_meeting(mid)["meta"]["title"] == "详情页的新标题")
+
+
+def check_manual_summary_entry(page):
+    mid = storage.create_live_meeting("手动整理入口")
+    try:
+        storage.update_meta(mid, status="asr_done")
+        page.goto(f"{BASE}/m/{urllib.parse.quote(mid)}", wait_until="networkidle")
+        # 等议题、笔记和模板返回后，首页签上的生成入口仍应可用。
+        page.locator("#summary-md .start-polish-btn").click(timeout=5000)
+        expect(page.locator("#polish-setup-modal")).to_be_visible()
+        page.click("#polish-setup-cancel")
+        check("议题加载后仍可手动生成纪要", storage.get_meeting_meta(mid)["status"] == "asr_done")
+    finally:
+        storage.delete_meeting(mid)
+
+
+def check_meeting_progress(page, mid):
+    storage.update_meta(mid, status="llm_summarizing", live_minutes_draft=True)
+    page.goto(BASE)
+    row = page.locator(f'#history li[data-id="{mid}"]')
+    expect(row.locator(".status-badge")).to_have_text("正在生成纪要")
+    row.locator('[data-act="rename"]').click()
+    page.fill("#msg-input", "还没写完的标题")
+    storage.update_meta(mid, status="llm_polishing", live_minutes_draft=False,
+                        polish_progress={"completed": 3, "total": 7, "retained": 1})
+    expect(row.locator(".status-badge")).to_have_text("纪要已生成", timeout=8000)
+    expect(row.locator(".history-progress")).to_have_text("逐字稿整理中 3/7 · 1 段保留原文")
+    expect(page.locator("#msg-input")).to_have_value("还没写完的标题")
+    page.press("#msg-input", "Escape")
+    storage.update_meta(mid, status="done",
+                        polish_progress={"completed": 7, "total": 7, "retained": 1})
+    expect(row.locator(".status-badge")).to_have_text("已完成", timeout=8000)
+    expect(row.locator(".history-progress")).to_have_text("1 段保留原文")
+    check("首页自动跟进纪要与逐字稿状态，不打断改名", page.url == BASE + "/")
+    storage.update_meta(mid, polish_progress=None)
 
 
 def main() -> int:
@@ -83,6 +144,9 @@ def main() -> int:
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=True, executable_path=str(CHROMIUM))
             page = browser.new_page()
+            check_manual_summary_entry(page)
+            check_meeting_rename(page, mid)
+            check_meeting_progress(page, mid)
 
             # ===== detail page: edit polished text =====
             page.goto(f"{BASE}/m/{qmid}")

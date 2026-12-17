@@ -10,7 +10,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-from openai import OpenAI
+from openai import APITimeoutError, OpenAI
 
 from app.config import LLMConfig
 
@@ -121,18 +121,18 @@ def is_serial_llm(cfg: LLMConfig | None) -> bool:
     return is_private_api_url(getattr(cfg.api, "base_url", ""))
 
 
-def _client(cfg: LLMConfig) -> OpenAI:
+def _client(cfg: LLMConfig, timeout: float = API_REQUEST_TIMEOUT_S) -> OpenAI:
     if cfg.mode == "api":
         return OpenAI(
             base_url=cfg.api.base_url,
             api_key=cfg.api.api_key,
-            timeout=API_REQUEST_TIMEOUT_S,
+            timeout=timeout,
             max_retries=0,
         )
     return OpenAI(
         base_url=cfg.ollama.base_url,
         api_key=cfg.ollama.api_key,
-        timeout=API_REQUEST_TIMEOUT_S,
+        timeout=timeout,
         max_retries=0,
     )
 
@@ -151,10 +151,9 @@ class EmptyLLMResponse(RuntimeError):
     content 为空）。必须当失败处理，否则空结果会被静默拼接进整理稿。"""
 
 
-def _chat_api(prompt: str, cfg: LLMConfig, json_mode: bool) -> str:
+def _chat_api(prompt: str, cfg: LLMConfig, json_mode: bool, timeout: float = API_REQUEST_TIMEOUT_S) -> str:
     # /no_think 后缀只对 Ollama 的思考型模型有意义（见 _chat_ollama 用原生 think:false），
     # 对 GLM/DeepSeek 等 API 是无害但无意义的 prompt 污染，这里不追加。
-    client = _client(cfg)
     kwargs = {
         "model": _model_name(cfg),
         "messages": [{"role": "user", "content": prompt.rstrip()}],
@@ -162,11 +161,12 @@ def _chat_api(prompt: str, cfg: LLMConfig, json_mode: bool) -> str:
     }
     if json_mode:
         kwargs["response_format"] = {"type": "json_object"}
-    resp = client.chat.completions.create(**kwargs)
+    with _client(cfg, timeout) as client:
+        resp = client.chat.completions.create(**kwargs)
     return _clean_response(resp.choices[0].message.content or "")
 
 
-def _chat_ollama(prompt: str, cfg: LLMConfig, json_mode: bool) -> str:
+def _chat_ollama(prompt: str, cfg: LLMConfig, json_mode: bool, timeout: float = 900) -> str:
     """Ollama 走原生 /api/chat 而不是 OpenAI 兼容接口：只有原生接口支持
     think 开关。思考型模型（如 qwen3.5）不关思考时 reasoning 可能失控、
     content 返回空（由 EmptyLLMResponse 兜底），但关思考整理质量明显下降
@@ -190,10 +190,13 @@ def _chat_ollama(prompt: str, cfg: LLMConfig, json_mode: bool) -> str:
     req = urllib.request.Request(
         base + "/api/chat", data=body, headers={"Content-Type": "application/json"}
     )
+    started = time.monotonic()
     try:
-        with urllib.request.urlopen(req, timeout=900) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             d = json.load(resp)
     except urllib.error.HTTPError as e:
+        if e.code in (408, 504):
+            raise
         # 老版本 Ollama / 不支持 thinking 的模型可能拒绝 think 字段，降级重试
         detail = e.read().decode(errors="replace")
         if e.code == 400 and "think" in detail.lower():
@@ -202,29 +205,50 @@ def _chat_ollama(prompt: str, cfg: LLMConfig, json_mode: bool) -> str:
                 base + "/api/chat", data=json.dumps(payload).encode(),
                 headers={"Content-Type": "application/json"},
             )
-            with urllib.request.urlopen(req, timeout=900) as resp:
+            remaining = timeout - (time.monotonic() - started)
+            if remaining <= 0:
+                raise TimeoutError("Ollama 请求超时") from e
+            with urllib.request.urlopen(req, timeout=remaining) as resp:
                 d = json.load(resp)
         else:
             raise RuntimeError(f"ollama /api/chat HTTP {e.code}: {detail}") from e
     return _clean_response((d.get("message") or {}).get("content") or "")
 
 
-def _chat(prompt: str, cfg: LLMConfig, json_mode: bool = False) -> str:
+def _chat(prompt: str, cfg: LLMConfig, json_mode: bool = False, *, timeout: float | None = None) -> str:
     if cfg.mode == "ollama":
-        text = _chat_ollama(prompt, cfg, json_mode)
+        text = _chat_ollama(prompt, cfg, json_mode, timeout or 900)
     else:
-        text = _chat_api(prompt, cfg, json_mode)
+        text = _chat_api(prompt, cfg, json_mode, timeout or API_REQUEST_TIMEOUT_S)
     if not text:
         raise EmptyLLMResponse(f"LLM 返回空内容（模型 {_model_name(cfg)}）")
     return text
 
 
-def _chat_retry(prompt: str, cfg: LLMConfig, json_mode: bool = False) -> str:
+def _is_timeout(exc: Exception) -> bool:
+    # OpenAI SDK、网关和 Ollama 的超时异常类型不同。
+    return (isinstance(exc, (APITimeoutError, TimeoutError))
+            or isinstance(getattr(exc, "reason", None), TimeoutError)
+            or getattr(exc, "status_code", None) in (408, 504)
+            or getattr(exc, "code", None) in (408, 504))
+
+
+def _chat_retry(prompt: str, cfg: LLMConfig, json_mode: bool = False,
+                *, chunk_timeout: float | None = None) -> str:
+    # 仅逐字稿分段共用一次等待预算。超时后不重发，其他瞬时错误只用剩余时间重试。
+    deadline = time.monotonic() + chunk_timeout if chunk_timeout is not None else None
     attempts = cfg.max_retries + 1
     for i in range(attempts):
         try:
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("逐字稿分段整理超时")
+                return _chat(prompt, cfg, json_mode=json_mode, timeout=remaining)
             return _chat(prompt, cfg, json_mode=json_mode)
         except Exception as e:
+            if deadline is not None and _is_timeout(e):
+                raise
             log.warning("llm chat failed (attempt %d/%d): %s", i + 1, attempts, e)
             if i == attempts - 1:
                 raise
@@ -330,7 +354,9 @@ def _similarity(a: str, b: str) -> float:
     return difflib.SequenceMatcher(None, na, nb).ratio()
 
 
-def polish(sentences: list[dict], cfg: LLMConfig, on_log=None, on_progress=None, meeting_context: str = "", template_hint: str = "", on_quality=None, checkpoint_path: Path | None = None) -> str:
+def polish(sentences: list[dict], cfg: LLMConfig, on_log=None, on_progress=None,
+           meeting_context: str = "", template_hint: str = "", on_quality=None,
+           checkpoint_path: Path | None = None, on_chunks=None) -> str:
     def _log(level, msg):
         if on_log:
             try:
@@ -340,7 +366,6 @@ def polish(sentences: list[dict], cfg: LLMConfig, on_log=None, on_progress=None,
     chunks = chunk_sentences(sentences, cfg.polish_chunk_minutes)
     ctx = _context_block(meeting_context) + (template_hint or "")
     _log("info", f"整理: 共 {len(chunks)} 段, 模型 {_model_name(cfg)}")
-    outputs: list[str | None] = [None] * len(chunks)
     flagged = []
 
     # 断点续传：加载同一会议上次已完成的分段整理缓存（仅当分段总数一致时复用）
@@ -353,6 +378,23 @@ def polish(sentences: list[dict], cfg: LLMConfig, on_log=None, on_progress=None,
         except Exception:
             cached_chunks = {}
 
+    # 并发模式可能先完成后面的段。恢复时先填入全部缓存，再写入新结果。
+    outputs = [cached_chunks.get(str(i)) for i in range(len(chunks))]
+    pending = [(i, chunk) for i, chunk in enumerate(chunks) if outputs[i] is None]
+    completed = len(chunks) - len(pending)
+    retained = sum(1 for text in outputs if text and " [整理失败]" in text)
+    if completed:
+        _log("info", f"已恢复 {completed}/{len(chunks)} 段逐字稿，其中 {retained} 段保留原文")
+
+    def _report():
+        if on_chunks:
+            on_chunks(completed, len(chunks), retained)
+        if on_progress and chunks and completed:
+            try:
+                on_progress(completed / len(chunks))
+            except Exception:
+                log.warning("逐字稿进度回调失败", exc_info=True)
+
     def _save_checkpoint():
         if not checkpoint_path:
             return
@@ -364,65 +406,55 @@ def polish(sentences: list[dict], cfg: LLMConfig, on_log=None, on_progress=None,
             tmp = checkpoint_path.with_suffix(".tmp")
             tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8", newline="\n")
             tmp.replace(checkpoint_path)
-        except Exception:
-            pass
+        except OSError as e:
+            _log("warn", f"未能保存逐字稿整理进度，重启后可能需要重新整理（{e}）")
 
     def _polish_one(i: int, chunk: list[dict]):
-        if str(i) in cached_chunks:
-            _log("info", f"第 {i+1}/{len(chunks)} 段复用上次已整理缓存")
-            return i, cached_chunks[str(i)], None
         t0 = time.time()
         _log("info", f"整理第 {i+1}/{len(chunks)} 段 ...")
         src = format_chunk(chunk)
         prompt = ctx + POLISH_PROMPT.format(input=src)
         try:
-            out = _chat_retry(prompt, cfg)
+            out = _chat_retry(prompt, cfg, chunk_timeout=API_REQUEST_TIMEOUT_S)
         except Exception as e:
             log.warning("polish chunk %d failed: %s", i + 1, e)
-            _log("warn", f"第 {i+1} 段整理失败（{e}）, 保留原文")
-            return i, format_chunk(chunk, mark_failed=True), None
+            reason = "请求超时" if _is_timeout(e) else f"整理失败（{e}）"
+            _log("warn", f"第 {i+1}/{len(chunks)} 段{reason}，保留原文")
+            return i, format_chunk(chunk, mark_failed=True), None, True
         sim = _similarity(src, out)
         flag_item = None
         if sim >= POLISH_ECHO_THRESHOLD:
             flag_item = (i + 1, sim)
             _log("warn", f"第 {i+1}/{len(chunks)} 段整理稿与原文几乎一致（相似度 {sim:.0%}），疑似模型未实际整理")
         _log("info", f"整理第 {i+1}/{len(chunks)} 段完成 ({time.time()-t0:.1f}s)")
-        return i, out, flag_item
+        return i, out, flag_item, False
 
-    use_parallel = cfg.mode == "api" and len(chunks) > 1 and not is_serial_llm(cfg)
+    def _record(result):
+        nonlocal completed, retained
+        idx, out, flag_item, kept_original = result
+        outputs[idx] = out
+        completed += 1
+        retained += int(kept_original)
+        if flag_item is not None:
+            flagged.append(flag_item)
+        _save_checkpoint()
+        _report()
+
+    _report()
+    use_parallel = cfg.mode == "api" and len(pending) > 1 and not is_serial_llm(cfg)
     if use_parallel:
-        done_count = 0
-        workers = min(3, len(chunks))
+        workers = min(3, len(pending))
         _log("info", f"API 模式开启 {workers} 路并发分段整理")
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            futs = [pool.submit(_polish_one, i, ch) for i, ch in enumerate(chunks)]
+            futs = [pool.submit(_polish_one, i, ch) for i, ch in pending]
             for fut in as_completed(futs):
-                idx, out, flag_item = fut.result()
-                outputs[idx] = out
-                _save_checkpoint()
-                if flag_item is not None:
-                    flagged.append(flag_item)
-                done_count += 1
-                if on_progress:
-                    try:
-                        on_progress(done_count / len(chunks))
-                    except Exception:
-                        pass
+                _record(fut.result())
     else:
-        if cfg.mode == "api" and len(chunks) > 1:
+        if cfg.mode == "api" and len(pending) > 1:
             _log("info", "内网/自部署模型接口：串行分段整理（避免并发排队超时）")
-        for i, chunk in enumerate(chunks):
-            idx, out, flag_item = _polish_one(i, chunk)
-            outputs[idx] = out
-            _save_checkpoint()
-            if flag_item is not None:
-                flagged.append(flag_item)
-            if on_progress:
-                try:
-                    on_progress((i + 1) / len(chunks))
-                except Exception:
-                    pass
-    _log("info", f"整理完成, 共 {len(chunks)} 段")
+        for i, chunk in pending:
+            _record(_polish_one(i, chunk))
+    _log("info", f"整理完成，共 {len(chunks)} 段，其中 {retained} 段保留原文")
     if on_quality:
         try:
             on_quality({

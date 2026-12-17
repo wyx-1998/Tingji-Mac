@@ -231,7 +231,7 @@ def test_private_api_url_detection_and_polish_checkpoint(tmp_path, monkeypatch):
     ckpt = tmp_path / ".polish_cache.json"
     calls = {"n": 0}
 
-    def fake_chat(prompt, _cfg, json_mode=False):
+    def fake_chat(prompt, _cfg, json_mode=False, **kwargs):
         calls["n"] += 1
         return f"## 说话人 0 [0:00]\n已整理-{calls['n']}"
 

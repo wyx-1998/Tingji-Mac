@@ -166,11 +166,13 @@ function applySpkToText(s) {
   return String(s).replace(/说话人\s*(\d+)/g, (m, n) => speakerNames[n] ? speakerNames[n] : m);
 }
 // v0.7 (3.1): 纪要条目时间戳 chip，点击回跳音频现场；title 顺带显示所属议题（3.3 联动）
-function tsChipHtml(sec) {
+function tsChipTitle(sec) {
   const t = topicAt(sec);
   const label = fmtSec(sec);
-  const title = t ? `跳到 ${label}（议题：${t.topic}）` : `跳到 ${label}`;
-  return `<button type="button" class="ts-chip" data-sec="${sec}" title="${escapeHtml(title)}">${label}</button>`;
+  return t ? `跳到 ${label}（议题：${t.topic}）` : `跳到 ${label}`;
+}
+function tsChipHtml(sec) {
+  return `<button type="button" class="ts-chip" data-sec="${sec}" title="${escapeHtml(tsChipTitle(sec))}">${fmtSec(sec)}</button>`;
 }
 function summaryItemHtml(x) {
   if (x && typeof x === 'object') {
@@ -309,38 +311,48 @@ if (copyMinutesWithNotesBtn) {
   });
 }
 
-// D16: 窄窗长标题溢出时提供展开查看全名入口
-function updateTitleOverflow() {
-  const h1 = document.getElementById('m-title');
-  const btn = document.getElementById('m-title-expand');
-  const pop = document.getElementById('m-title-full');
-  if (!h1 || !btn) return;
-  const overflow = meetingLoaded && h1.scrollWidth > h1.clientWidth + 2;
-  btn.classList.toggle('hidden', !overflow);
-  if (!overflow && pop) {
-    pop.classList.add('hidden');
-    btn.setAttribute('aria-expanded', 'false');
-  }
-}
+const titleEl = document.getElementById('m-title');
 const titleExpandBtn = document.getElementById('m-title-expand');
-if (titleExpandBtn) {
-  titleExpandBtn.addEventListener('click', () => {
-    const pop = document.getElementById('m-title-full');
-    if (!pop) return;
-    const willOpen = pop.classList.contains('hidden');
-    pop.textContent = document.getElementById('m-title').textContent || '';
-    pop.classList.toggle('hidden', !willOpen);
-    titleExpandBtn.setAttribute('aria-expanded', String(willOpen));
-  });
+const titleFull = document.getElementById('m-title-full');
+let renamingTitle = false;
+
+function setMeetingTitle(title) {
+  titleEl.textContent = title;
+  titleEl.title = `${title}（点击修改会议标题）`;
+  titleEl.setAttribute('aria-label', `${title}，修改会议标题`);
+  document.title = `${title} · 伢记`;
+  titleFull.textContent = title;
+  updateTitleOverflow();
 }
-document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape') {
-    const pop = document.getElementById('m-title-full');
-    if (pop && !pop.classList.contains('hidden')) {
-      pop.classList.add('hidden');
-      if (titleExpandBtn) titleExpandBtn.setAttribute('aria-expanded', 'false');
+
+async function renameCurrentMeeting(id) {
+  if (!meetingLoaded || renamingTitle) return;
+  renamingTitle = true;
+  try {
+    const title = await renameMeetingDialog(id, titleEl.textContent);
+    if (title) {
+      setMeetingTitle(title);
+      showToast('已修改会议标题', 'ok');
     }
+  } finally {
+    renamingTitle = false;
   }
+}
+
+// D16: 窄窗长标题溢出时提供展开查看全名入口
+function showFullTitle(open) {
+  titleFull.classList.toggle('hidden', !open);
+  titleExpandBtn.setAttribute('aria-expanded', String(open));
+}
+
+function updateTitleOverflow() {
+  const overflow = meetingLoaded && titleEl.scrollWidth > titleEl.clientWidth + 2;
+  titleExpandBtn.classList.toggle('hidden', !overflow);
+  if (!overflow) showFullTitle(false);
+}
+titleExpandBtn.addEventListener('click', () => showFullTitle(titleFull.classList.contains('hidden')));
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape') showFullTitle(false);
 });
 
 // 时间轴折叠控制（窄边栏默认收起省空间，宽屏默认展开）
@@ -445,19 +457,17 @@ async function savePrePolish(payload) {
   } catch (e) { /* 静默，整理时再存一次 */ }
 }
 async function runPolish() {
-  const retryBtn = document.getElementById('retry-btn');
-  const ctaBtn = document.querySelector('.start-polish-btn');
-  const setBusy = (text) => {
-    if (retryBtn) { retryBtn.disabled = true; retryBtn.textContent = text; }
-    if (ctaBtn) { ctaBtn.disabled = true; ctaBtn.textContent = text; ctaBtn.classList.add('busy'); }
-  };
-  setBusy('整理中…');
+  const buttons = document.querySelectorAll('#retry-btn, .start-polish-btn');
+  for (const btn of buttons) {
+    btn.disabled = true;
+    btn.textContent = '正在生成纪要…';
+  }
   try {
     const r = await fetch(`/api/meetings/${meetingId}/retry-llm`, { method: 'POST' });
     if (!r.ok) throw new Error('提交失败');
-    const { task_id } = await r.json();
-    await pollTaskUntilDone(task_id, s => setBusy(`整理中… ${s.progress || 0}%`), ['done']);
-    location.reload();
+    // 手动整理和自动整理共用一次轮询，纪要可读时就更新页面。
+    currentStatus = 'llm_summarizing';
+    pollStatusIfProcessing();
   } catch (e) {
     await alertDialog('整理失败: ' + e.message);
     location.reload();
@@ -481,7 +491,11 @@ resumeBtn.addEventListener('click', async () => {
     } else if (d.action === 'mark_error') {
       await alertDialog('实时录音已中断，会议被标记为失败。');
       location.reload();
-    } else if ((d.action === 'run_pipeline' || d.action === 'retry_llm' || d.action === 'recover_live') && d.task_id) {
+    } else if (d.action === 'retry_llm' && d.task_id) {
+      currentStatus = isProcessingStatus(d.status) ? d.status : 'llm_summarizing';
+      resumeBtn.classList.add('hidden');
+      pollStatusIfProcessing();
+    } else if ((d.action === 'run_pipeline' || d.action === 'recover_live') && d.task_id) {
       resumeBtn.textContent = '恢复中…';
       await pollTaskUntilDone(d.task_id, s => { resumeBtn.textContent = `恢复中… ${s.progress || 0}%`; }, ['done', 'asr_done']);
       location.reload();
@@ -1309,6 +1323,10 @@ function topicSegTitle(s) {
 }
 
 function renderTopicTimeline() {
+  // 议题异步返回时只更新跳转提示，保留「一键生成」按钮、文本选区和未提交的编辑。
+  for (const chip of document.querySelectorAll('#summary-md .ts-chip')) {
+    chip.title = tsChipTitle(Number(chip.dataset.sec));
+  }
   const wrap = document.getElementById('topic-timeline-wrap');
   const bar = document.getElementById('topic-timeline');
   if (!wrap || !bar) return;
@@ -1383,10 +1401,6 @@ async function runTopicGeneration(isRegen) {
     const { task_id } = await r.json();
     await pollTaskUntilDone(task_id, s => { progBtn.textContent = `生成中… ${s.progress || 0}%`; }, ['done']);
     await refreshTopics();
-    // D15: 若用户正在编辑纪要草稿，绝不覆盖 #summary-md DOM！
-    if (editingTab !== 'summary') {
-      document.getElementById('summary-md').innerHTML = currentSummaryJson ? renderSummaryJson(currentSummaryJson) : renderMd(currentSummary);
-    }
   } catch (e) {
     await alertDialog('议题时间轴生成失败: ' + e.message);
   } finally {
@@ -1432,10 +1446,6 @@ async function saveTopicSegments(segs) {
     topicsEditMode = segs.length > 0 ? topicsEditMode : false;
     closeModal(topicModal);
     renderTopicTimeline();
-    // D15 (UI-P0): 保存议题时若纪要正在编辑中，严禁重写 #summary-md，保护未提交草稿
-    if (editingTab !== 'summary') {
-      document.getElementById('summary-md').innerHTML = currentSummaryJson ? renderSummaryJson(currentSummaryJson) : renderMd(currentSummary);
-    }
     return true;
   } catch (e) {
     hint.textContent = '保存失败: ' + e.message;
@@ -1902,7 +1912,7 @@ function updateLiveDraftBanner() {
       asr_running: '后台正在离线二次精转（说话人分离），完成后将自动生成终版纪要…',
       llm_polishing: '后台正在润色逐字稿与切分议题时间轴，完成后自动更新为终版纪要…',
       llm_summarizing: '后台正在生成终版会议纪要，马上自动刷新…',
-      llm_topics: '终版纪要已就绪，正在完善议题时间轴…',
+      llm_topics: '后台正在整理议题时间轴…',
     };
     txt.textContent = '当前展示会中实时纪要（初版）· ' + (stageMap[currentStatus] || '后台正在自动生成终版纪要…');
   } else if (currentStatus === 'error') {
@@ -1910,6 +1920,17 @@ function updateLiveDraftBanner() {
   } else {
     txt.textContent = '当前展示会中实时纪要（初版）· 如需终版润色纪要，可在右上角「··· → 开始整理」重新生成。';
   }
+}
+
+function updateMeetingMeta(meta) {
+  const duration = meta.duration_ms
+    ? `${Math.floor(meta.duration_ms / 60000)}分${Math.floor((meta.duration_ms % 60000) / 1000)}秒`
+    : '--';
+  const { label, detail } = meetingStatus(meta);
+  const fields = [fmtDate(meta.created_at), duration, `${meta.spk_count || 0} 人`, label, detail, fmtTotalTimings(meta.timings)];
+  const line = fields.filter(Boolean).join(' · ');
+  const el = document.getElementById('m-meta');
+  if (el.textContent !== line) el.textContent = line;
 }
 
 function pollStatusIfProcessing() {
@@ -1920,7 +1941,9 @@ function pollStatusIfProcessing() {
   statusTimer = setTimeout(async () => {
     statusTimer = null;
     try {
-      const r = await fetch(`/api/meetings/${meetingId}`);
+      const r = await fetch(`/api/meetings/${meetingId}?meta_only=true`, {
+        cache: 'no-store', signal: AbortSignal.timeout?.(15000),
+      });
       if (!r.ok) {
         statusPollFails = Math.min(statusPollFails + 1, 5);
         pollStatusIfProcessing();
@@ -1928,10 +1951,16 @@ function pollStatusIfProcessing() {
       }
       statusPollFails = 0;
       const data = await r.json();
+      // 输入或保存标题期间不消费状态变化，避免终版到达时刷新丢失改名。
+      if (renamingTitle) {
+        pollStatusIfProcessing();
+        return;
+      }
       const st = (data.meta || {}).status;
       const wasDraft = liveMinutesDraft;
       liveMinutesDraft = !!(data.meta && data.meta.live_minutes_draft);
-      if (wasDraft && !liveMinutesDraft) {
+      const newSummary = data.meta?.summary_ready && (!hasSummaryContent() || currentStatus === 'llm_summarizing');
+      if ((wasDraft && !liveMinutesDraft) || newSummary) {
         if (editingTab) {
           pendingReloadAfterEdit = true;
           updateLiveDraftBanner();
@@ -1940,15 +1969,9 @@ function pollStatusIfProcessing() {
           return;
         }
       }
-      if (st && st !== currentStatus) {
+      if (st) {
         currentStatus = st;
-        const metaEl = document.getElementById('m-meta');
-        if (metaEl && data.meta) {
-          const durationStr = data.meta.duration_ms
-            ? `${Math.floor(data.meta.duration_ms/60000)}分${Math.floor((data.meta.duration_ms%60000)/1000)}秒`
-            : '--';
-          metaEl.textContent = `${fmtDate(data.meta.created_at)} · ${durationStr} · ${data.meta.spk_count || 0} 人 · ${statusLabel(st)}`;
-        }
+        updateMeetingMeta(data.meta);
         updateLiveDraftBanner();
       }
       if (!isProcessingStatus(st)) {
@@ -1971,6 +1994,7 @@ async function load() {
   const bodyEl = document.getElementById('meeting-body');
   if (bodyEl) bodyEl.setAttribute('aria-busy', 'true');
   meetingLoaded = false;
+  titleEl.disabled = true;
   updateCopyMinutesButtons();
   try {
     const r = await fetch(`/api/meetings/${meetingId}`);
@@ -1997,16 +2021,7 @@ async function load() {
       setAudioAvailable(false);
     }
 
-    document.getElementById('m-title').textContent = meta.title;
-    document.getElementById('m-title').title = meta.title;
-    document.getElementById('m-page-title').textContent = `${meta.title} · 伢记`;
-    const durationStr = meta.duration_ms
-      ? `${Math.floor(meta.duration_ms/60000)}分${Math.floor((meta.duration_ms%60000)/1000)}秒`
-      : '--';
-    let metaLine = `${fmtDate(meta.created_at)} · ${durationStr} · ${meta.spk_count} 人 · ${statusLabel(meta.status)}`;
-    const tStr = fmtTotalTimings(meta.timings);
-    if (tStr) metaLine += ' · ' + tStr;
-    document.getElementById('m-meta').textContent = metaLine;
+    updateMeetingMeta(meta);
     const pwEl = document.getElementById('polish-warning');
     const pwText = document.getElementById('polish-warning-text');
     if (meta.polish_warning && !meta.polish_warning_dismissed) {
@@ -2018,6 +2033,9 @@ async function load() {
     currentStatus = meta.status;
     liveMinutesDraft = !!meta.live_minutes_draft;
     meetingLoaded = true;
+    setMeetingTitle(meta.title);
+    titleEl.onclick = () => renameCurrentMeeting(meta.id);
+    titleEl.disabled = false;
     updateLiveDraftBanner();
     const retryBtn = document.getElementById('retry-btn');
     const processing = PROCESSING_STATUSES;
@@ -2051,9 +2069,6 @@ async function load() {
         const topicsD = topicsRes.value;
         currentTopics = (topicsD && Array.isArray(topicsD.segments) && topicsD.segments.length) ? topicsD : null;
         renderTopicTimeline();
-        if (editingTab !== 'summary') {
-          document.getElementById('summary-md').innerHTML = currentSummaryJson ? renderSummaryJson(currentSummaryJson) : renderMd(currentSummary);
-        }
       }
       if (tplRes.status === 'fulfilled' && tplRes.value) {
         templates = tplRes.value.templates || [];

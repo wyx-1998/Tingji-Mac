@@ -1,4 +1,5 @@
 import asyncio
+import json
 from types import SimpleNamespace
 from unittest import mock
 
@@ -220,7 +221,7 @@ def test_run_polish_sets_and_clears_polish_warning(data_dir, monkeypatch):
     cfg = mock.Mock()
 
     def fake_polish(sentences, _cfg, on_log=None, on_progress=None,
-                    meeting_context="", template_hint="", on_quality=None, _info=None):
+                    meeting_context="", template_hint="", on_quality=None, **kwargs):
         if on_quality:
             on_quality(fake_polish.info)
         return "## 说话人 0\nhi"
@@ -422,6 +423,49 @@ def _meeting_with_raw(data_dir, name="t"):
     storage.save_raw(mid, {"text": "x", "sentences": [
         {"text": "hi", "start": 0, "end": 1000, "spk": 0}], "spk_count": 1})
     return mid
+
+
+def test_resume_polish_preserves_summary_topics_and_cached_chunks(data_dir, monkeypatch):
+    mid = _meeting_with_raw(data_dir, "项目例会")
+    storage.save_raw(mid, {"sentences": [
+        {"spk": 0, "start": i * 60000, "text": str(i)} for i in range(3)
+    ]})
+    storage.save_summary(mid, "已经校对过的纪要")
+    storage.save_topics(mid, {"segments": [{"topic": "保留议题"}]})
+    storage.update_meta(mid, status="llm_polishing", live_minutes_draft=False)
+    ckpt = storage.meeting_dir(mid) / ".polish_cache.json"
+    ckpt.write_text(json.dumps({"total": 3, "chunks": {"0": "已整理的第一段"}}))
+    cfg = SimpleNamespace(llm=SimpleNamespace(mode="ollama", polish_chunk_minutes=1,
+                          ollama=SimpleNamespace(model="test"), max_retries=2))
+    chat = mock.Mock(side_effect=[TimeoutError(), "最后一段已完成"])
+    monkeypatch.setattr(tasks.llm, "_chat", chat)
+    monkeypatch.setattr(tasks.llm, "summarize", mock.Mock(side_effect=AssertionError("不应重复总结")))
+    tid = tasks.register_task(mid)["task_id"]
+    asyncio.run(tasks.resume_llm(mid, cfg, tid))
+    data = storage.get_meeting(mid)
+    assert data["meta"]["status"] == "done"
+    assert data["meta"]["polish_progress"] == {"completed": 3, "total": 3, "retained": 1}
+    assert data["summary"] == "已经校对过的纪要"
+    assert storage.load_topics(mid)["segments"] == [{"topic": "保留议题"}]
+    assert chat.call_count == 2 and not ckpt.exists()
+    assert data["processed"].startswith("已整理的第一段")
+    assert "[整理失败]" in data["processed"] and data["processed"].endswith("最后一段已完成")
+
+
+@pytest.mark.parametrize("draft,manual", [(True, False), (False, True)])
+def test_draft_recovery_and_manual_retry_generate_new_minutes(data_dir, monkeypatch, draft, manual):
+    mid = _meeting_with_raw(data_dir)
+    storage.save_summary(mid, "上一次结果")
+    storage.update_meta(mid, status="llm_polishing", live_minutes_draft=draft)
+    cfg = SimpleNamespace(llm=SimpleNamespace(mode="ollama"))
+    monkeypatch.setattr(tasks.llm, "summarize", mock.Mock(return_value="新纪要"))
+    monkeypatch.setattr(tasks, "_run_topics", mock.AsyncMock())
+    monkeypatch.setattr(tasks, "_run_polish", mock.AsyncMock())
+    tid = tasks.register_task(mid)["task_id"]
+    run = tasks.retry_llm if manual else tasks.resume_llm
+    asyncio.run(run(mid, cfg, tid))
+    assert storage.get_meeting(mid)["summary"] == "新纪要"
+    assert tasks.POLISH_START >= tasks.SUMMARY_END
 
 
 def test_retry_llm_runs_topics_after_summarize(data_dir, monkeypatch):

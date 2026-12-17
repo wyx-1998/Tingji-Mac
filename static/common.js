@@ -63,10 +63,28 @@ function fmtDate(iso) {
 
 function statusLabel(s) {
   return {
-    pending: '排队', converting: '转换中', asr_running: '识别中', asr_done: '待整理',
-    live_recording: '实时中', llm_polishing: '整理中', llm_summarizing: '总结中',
-    llm_topics: '议题分段中', done: '完成', error: '失败',
+    pending: '排队中', converting: '正在转换音频', asr_running: '正在转写', asr_done: '待整理',
+    live_recording: '实时中', llm_polishing: '逐字稿整理中', llm_summarizing: '正在生成纪要',
+    llm_topics: '正在整理议题', done: '已完成', error: '失败',
   }[s] || s;
+}
+
+// 进度分母是全部分段，分子包含已保留原文的段，不将当前请求计为已处理。
+function meetingStatus(m) {
+  const polishing = m.status === 'llm_polishing';
+  const ready = (polishing || m.status === 'llm_topics') && m.summary_ready && !m.live_minutes_draft;
+  const p = m.polish_progress;
+  let label = statusLabel(m.status);
+  if (polishing && p?.total > 0) label += ` ${p.completed}/${p.total}`;
+  const notes = ready ? [label] : [];
+  if ((polishing || m.status === 'done') && p?.retained > 0) {
+    notes.push(`${p.retained} 段保留原文`);
+  }
+  return {
+    label: ready ? '纪要已生成' : label,
+    detail: notes.join(' · '),
+    style: ready ? 'done' : m.status,
+  };
 }
 
 // §7: "处理中"状态集合收敛到一处（app.js / meeting.js 原各声明一份且内容不一，
@@ -290,22 +308,72 @@ function promptDialog(message, defaultValue, opts) {
   opts = opts || {};
   return new Promise(resolve => {
     const m = _msgEl();
-    if (!m) { return resolve(window.prompt(message, defaultValue || '')); }
+    if (!m) {
+      const value = window.prompt(message, defaultValue || '');
+      if (value === null || !opts.onSubmit) return resolve(value);
+      return resolve(opts.onSubmit(value).catch(e => { window.alert(e.message); return null; }));
+    }
     document.getElementById('msg-title').textContent = opts.title || '请输入';
-    document.getElementById('msg-body').innerHTML = `<p>${escapeHtml(message)}</p><input id="msg-input" type="text" maxlength="120" style="width:100%;box-sizing:border-box;margin-top:8px">`;
+    document.getElementById('msg-body').innerHTML = `
+      <label for="msg-input" class="hint">${escapeHtml(message)}</label>
+      <input id="msg-input" type="text" maxlength="120" style="margin-top:8px">
+      <div id="msg-error" class="error hidden" role="alert"></div>`;
     const actions = document.getElementById('msg-actions');
     actions.innerHTML = `<button type="button" id="msg-cancel">取消</button><button class="primary" type="button" id="msg-ok">${escapeHtml(opts.okText || '确定')}</button>`;
     const input = document.getElementById('msg-input');
+    const ok = document.getElementById('msg-ok');
+    const cancel = document.getElementById('msg-cancel');
+    const error = document.getElementById('msg-error');
     input.value = defaultValue || '';
     let settled = false;
     const done = (val) => { if (settled) return; settled = true; actions.innerHTML = ''; closeModal(m); resolve(val); };
-    openModal(m, { focus: '#msg-input', onEsc: () => done(null) });
-    document.getElementById('msg-ok').onclick = () => done(input.value);
-    document.getElementById('msg-cancel').onclick = () => done(null);
-    m.onclick = (e) => { if (e.target === m) done(null); };
+    const dismiss = () => { if (!ok.disabled) done(null); };
+    openModal(m, { focus: '#msg-input', onEsc: dismiss });
+    if (opts.select) input.select();
+    ok.onclick = async () => {
+      if (settled || ok.disabled) return;
+      if (!opts.onSubmit) return done(input.value);
+      // 等待写入成功后再关弹窗，失败时保留输入供重试。
+      ok.disabled = cancel.disabled = input.readOnly = true;
+      ok.textContent = '保存中…';
+      error.classList.add('hidden');
+      try {
+        done(await opts.onSubmit(input.value));
+      } catch (e) {
+        ok.disabled = cancel.disabled = input.readOnly = false;
+        ok.textContent = opts.okText || '确定';
+        error.textContent = e.message || '保存失败，请重试';
+        error.classList.remove('hidden');
+        input.focus();
+      }
+    };
+    cancel.onclick = dismiss;
+    m.onclick = (e) => { if (e.target === m) dismiss(); };
     input.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') { e.preventDefault(); done(input.value); }
+      if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); ok.click(); }
     });
+  });
+}
+
+// 首页与详情页都传接口返回的原始 ID，中文路径只在请求时编码一次。
+function renameMeetingDialog(id, currentTitle) {
+  return promptDialog('会议标题（最多 120 字）', currentTitle, {
+    title: '重命名会议', okText: '保存', select: true,
+    async onSubmit(value) {
+      const title = value.trim();
+      if (!title) throw new Error('标题不能为空');
+      if (title === currentTitle) return null;
+      const r = await fetch(`/api/meetings/${encodeURIComponent(id)}/title`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title }),
+        signal: AbortSignal.timeout?.(15000),
+      });
+      const data = await r.json().catch(() => ({}));
+      if (r.status === 404) throw new Error('找不到这场会议，请刷新后重试');
+      if (!r.ok || !data.title) throw new Error(data.detail || '标题保存失败，请重试');
+      return data.title;
+    },
   });
 }
 

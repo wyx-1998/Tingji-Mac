@@ -106,11 +106,17 @@ def test_delete_meeting_full_removes_files(client):
     assert not storage.meeting_dir(mid).exists()
 
 
-def test_rename_meeting(client):
+@pytest.mark.parametrize("status", [
+    "pending", "converting", "asr_running", "live_recording", "asr_done",
+    "llm_polishing", "llm_summarizing", "llm_topics", "done", "error",
+])
+def test_rename_meeting(client, status):
     mid = client.post("/api/upload", files={"audio": ("a.wav", io.BytesIO(b"x"), "audio/wav")}, data={"title": "旧名"}).json()["meeting_id"]
-    r = client.put(f"/api/meetings/{mid}/title", json={"title": "新名字"})
+    storage.update_meta(mid, status=status, tags=["周会"])
+    before = client.get(f"/api/meetings/{mid}").json()["meta"]
+    r = client.put(f"/api/meetings/{mid}/title", json={"title": "  新名字  "})
     assert r.status_code == 200 and r.json()["title"] == "新名字"
-    assert client.get(f"/api/meetings/{mid}").json()["meta"]["title"] == "新名字"
+    assert client.get(f"/api/meetings/{mid}").json()["meta"] == {**before, "title": "新名字"}
 
 
 def test_rename_meeting_rejects_empty(client):
@@ -407,6 +413,39 @@ def test_update_config_yaml_mutates_and_writes(tmp_path, monkeypatch):
 
 def _upload(client, title="T"):
     return client.post("/api/upload", files={"audio": ("a.wav", io.BytesIO(b"x"), "audio/wav")}, data={"title": title}).json()["meeting_id"]
+
+
+def test_progress_requires_final_minutes_and_matches_list_and_detail(client):
+    mid = _upload(client)
+    counts = {"completed": 3, "total": 7, "retained": 1}
+    storage.update_meta(mid, status="llm_polishing", polish_progress=counts)
+
+    def check_ready(expected):
+        row = next(m for m in client.get("/api/meetings").json() if m["id"] == mid)
+        meta = client.get(f"/api/meetings/{mid}").json()["meta"]
+        assert row == meta
+        assert client.get(f"/api/meetings/{mid}?meta_only=true").json() == {"meta": meta}
+        assert row["summary_ready"] is expected
+        assert row["polish_progress"] == counts
+        assert "summary" not in row and "raw" not in row
+
+    check_ready(False)
+    storage.update_meta(mid, live_minutes_draft=True)
+    storage.save_summary(mid, "初版")
+    check_ready(False)
+    storage.save_summary(mid, "终版")
+    storage.update_meta(mid, live_minutes_draft=False)
+    check_ready(True)
+    assert "summary_ready" not in storage.get_meeting(mid)["meta"]
+
+
+def test_legacy_retained_count_is_per_chunk_without_rewriting_meeting(client):
+    mid = _upload(client)
+    storage.save_processed(mid, "## 说话人 0 [0:00] [整理失败]\n原文\n"
+                           "## 说话人 1 [0:10] [整理失败]\n回复\n\n---\n\n正常整理段")
+    row = next(m for m in client.get("/api/meetings").json() if m["id"] == mid)
+    assert row["polish_progress"]["retained"] == 1
+    assert "polish_progress" not in storage.get_meeting(mid)["meta"]
 
 
 def test_retry_llm_runs_in_background_with_registered_task(client, monkeypatch):

@@ -1,5 +1,8 @@
+import json
+import urllib.error
 from unittest import mock
 
+import httpx
 import pytest
 
 from app import llm
@@ -86,6 +89,69 @@ def test_polish_fallback_on_failure(cfg_api):
         md = llm.polish(sentences, cfg_api)
     assert "[整理失败]" in md
     assert "hi" in md
+
+
+@pytest.mark.parametrize("failure", [
+    llm.APITimeoutError(request=httpx.Request("POST", "http://localhost/")),
+    TimeoutError(),
+    urllib.error.URLError(TimeoutError()),
+    urllib.error.HTTPError("http://localhost/", 504, "Timeout", {}, None),
+])
+def test_polish_timeout_keeps_original_once_and_continues(cfg_api, tmp_path, failure):
+    cfg_api.api.base_url = "http://127.0.0.1:3333"
+    sentences = [
+        {"text": "原始发言", "start": 12000, "end": 14000, "spk": 0},
+        {"text": "后面的发言", "start": 420000, "end": 421000, "spk": 1},
+    ]
+    cache = tmp_path / ".polish_cache.json"
+    counts = []
+    with mock.patch("app.llm._chat", side_effect=[failure, "后段已完成"]) as chat:
+        md = llm.polish(sentences, cfg_api, checkpoint_path=cache,
+                        on_chunks=lambda *args: counts.append(args))
+        assert chat.call_count == 2
+        assert all(0 < c.kwargs["timeout"] <= 180 for c in chat.call_args_list)
+        assert "## 说话人 0 [0:12] [整理失败]\n原始发言" in md
+        assert "后段已完成" in md
+        assert counts == [(0, 2, 0), (1, 2, 1), (2, 2, 1)]
+        assert llm.polish(sentences, cfg_api, checkpoint_path=cache) == md
+        assert chat.call_count == 2
+
+
+@pytest.mark.parametrize("status", [408, 504])
+def test_polish_ollama_gateway_timeout_not_retried(cfg_ollama, status):
+    error = urllib.error.HTTPError("http://localhost/api/chat", status, "Timeout", {}, None)
+    with mock.patch("urllib.request.urlopen", side_effect=error) as request:
+        md = llm.polish([{"spk": 0, "start": 0, "text": "完整原文"}], cfg_ollama)
+        assert request.call_count == 1
+        assert "完整原文" in md and "[整理失败]" in md
+
+
+def test_polish_non_timeout_retries_share_one_budget(cfg_api):
+    with mock.patch("app.llm.time.monotonic", side_effect=[0, 0, 120]), \
+            mock.patch("app.llm._chat", side_effect=[llm.EmptyLLMResponse(), "有效内容"]) as chat:
+        assert llm._chat_retry("prompt", cfg_api, chunk_timeout=180) == "有效内容"
+        assert [c.kwargs["timeout"] for c in chat.call_args_list] == [180, 60]
+
+
+def test_summary_timeout_still_retries(cfg_api):
+    with mock.patch("app.llm._chat", side_effect=[TimeoutError(), '{"summary":"完成"}']) as chat:
+        assert llm.summarize("短文", cfg_api)["summary"] == "完成"
+        assert chat.call_count == 2
+
+
+def test_non_contiguous_polish_cache_survives_resume(cfg_api, tmp_path):
+    cache = tmp_path / ".polish_cache.json"
+    cache.write_text(json.dumps({"total": 3, "chunks": {"2": "末段已完成"}}))
+    sentences = [{"spk": 0, "text": str(i), "start": i * 420000} for i in range(3)]
+    cfg_api.api.base_url = "http://localhost:8001"
+
+    def check_progress(completed, total, retained):
+        assert json.loads(cache.read_text(encoding="utf-8"))["chunks"]["2"] == "末段已完成"
+
+    with mock.patch("app.llm._chat", side_effect=["第一段", "第二段"]) as chat:
+        md = llm.polish(sentences, cfg_api, checkpoint_path=cache, on_chunks=check_progress)
+        assert chat.call_count == 2
+        assert md.endswith("末段已完成")
 
 
 def test_summarize_short_returns_structured(cfg_api):
