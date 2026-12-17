@@ -146,10 +146,25 @@ foreach ($pruneRel in @(
 Write-Host "=== [5/6] 内置 ffmpeg.exe 与 ffprobe.exe ===" -ForegroundColor Cyan
 $BinDir = Join-Path $StageDir "bin"
 New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
-$ffZip = Join-Path $DownloadCache "ffmpeg-release-essentials.zip"
+$ffZip = Join-Path $DownloadCache "ffmpeg-win64.zip"
 if (-not (Test-Path $ffZip)) {
-    Write-Host "  Downloading ffmpeg-release-essentials.zip..."
-    Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile $ffZip -UseBasicParsing
+    $headers = @{ "User-Agent" = "yaji-meeting-builder" }
+    if ($env:GITHUB_TOKEN) {
+        $headers["Authorization"] = "Bearer $($env:GITHUB_TOKEN)"
+    }
+    $ffUrl = $null
+    try {
+        $ffRel = Invoke-RestMethod -Uri "https://api.github.com/repos/GyanD/codexffmpeg/releases/latest" -Headers $headers
+        $ffAsset = $ffRel.assets | Where-Object { $_.name -match 'essentials_build\.zip$' } | Select-Object -First 1
+        if ($ffAsset) { $ffUrl = $ffAsset.browser_download_url }
+    } catch {
+        Write-Host "  GyanD/codexffmpeg API lookup failed, falling back to BtbN/FFmpeg-Builds..." -ForegroundColor Yellow
+    }
+    if (-not $ffUrl) {
+        $ffUrl = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip"
+    }
+    Write-Host "  Downloading ffmpeg from $ffUrl ..."
+    Invoke-WebRequest -Uri $ffUrl -OutFile $ffZip -UseBasicParsing
 }
 $ffExtract = Join-Path $DownloadCache "ffmpeg-extract"
 if (Test-Path $ffExtract) { Remove-Item -Recurse -Force $ffExtract }
