@@ -1053,7 +1053,7 @@ def test_realtime_grace_expiry_finalizes(client, monkeypatch):
         _recv_until_ready(ws1)
         ws1.send_bytes(b"\x00" * 3200)
         assert ws1.receive_json()["type"] == "sentence"
-    _wait_for(lambda: finalized != [])
+    _wait_for(lambda: finalized != [] and mid not in main._live_sessions and created[0].closed)
     assert mid not in main._live_sessions
     assert created[0].closed is True
     assert finalized[0][1] == 3200
