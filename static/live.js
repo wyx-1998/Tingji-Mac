@@ -23,7 +23,14 @@ const origTitle = document.title;
 // { id, ts, text, status: 'pending'|'sending'|'synced'|'failed', error }
 const liveNotesQueue = [];
 let nextNoteSeq = 1;
-const hasNativeAudio = !!(window.__tingjiNativeAudio && window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.tingjiAudio);
+const yajiBridge = window.yajiBridge || {
+  platform: 'web',
+  hasNativeAudio: !!(window.__tingjiNativeAudio && window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.tingjiAudio),
+  postAudio(payload) {
+    try { window.webkit.messageHandlers.tingjiAudio.postMessage(payload); } catch {}
+  },
+};
+const hasNativeAudio = !!yajiBridge.hasNativeAudio;
 let captureMode = hasNativeAudio ? "both" : "mic";
 let usingNativeCapture = false;
 let latestLiveMinutes = null;
@@ -67,7 +74,7 @@ if (hasNativeAudio && $("live-mode-bar")) {
 if ($("live-perm-btn")) {
   $("live-perm-btn").addEventListener("click", () => {
     if (hasNativeAudio) {
-      window.webkit.messageHandlers.tingjiAudio.postMessage({ action: "openScreenPermission" });
+      yajiBridge.postAudio({ action: "openScreenPermission" });
     }
   });
 }
@@ -883,8 +890,11 @@ async function start() {
     showPermBanner("", false);
     if (hasNativeAudio) {
       usingNativeCapture = true;
-      setStatus(captureMode === "mic" ? "正在启动麦克风…" : "正在启动系统音频内录（首次需授权）…");
-      window.webkit.messageHandlers.tingjiAudio.postMessage({
+      const sysStartHint = yajiBridge.platform === "win"
+        ? "正在启动系统音频内录（WASAPI）…"
+        : "正在启动系统音频内录（首次需授权）…";
+      setStatus(captureMode === "mic" ? "正在启动麦克风…" : sysStartHint);
+      yajiBridge.postAudio({
         action: "start",
         mode: captureMode,
         attemptId: myGen,
@@ -992,7 +1002,7 @@ async function start() {
 
 function cleanupAudio(keepModeLocked) {
   if (usingNativeCapture && hasNativeAudio) {
-    try { window.webkit.messageHandlers.tingjiAudio.postMessage({ action: "stop" }); } catch {}
+    yajiBridge.postAudio({ action: "stop" });
     usingNativeCapture = false;
   }
   if (proc) { proc.disconnect(); proc = null; }

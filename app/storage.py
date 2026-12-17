@@ -1,8 +1,10 @@
 import json
 import logging
+import os
 import re
 import shutil
 import threading
+import time
 import uuid
 import wave
 from datetime import datetime
@@ -25,12 +27,48 @@ def _meta_lock(meeting_id: str) -> threading.RLock:
         return lk
 
 
+def _replace_with_retry(src: Path, dst: Path, retries: int = 8, delay: float = 0.05) -> None:
+    """Replace dst with src, retrying transient Windows PermissionError locks."""
+    for attempt in range(retries):
+        try:
+            src.replace(dst)
+            return
+        except PermissionError:
+            if attempt >= retries - 1:
+                raise
+            time.sleep(delay * (attempt + 1))
+
+
+def _rename_with_retry(src: Path, dst: Path, retries: int = 8, delay: float = 0.05) -> None:
+    """Rename path, retrying transient Windows file-lock PermissionError."""
+    for attempt in range(retries):
+        try:
+            src.rename(dst)
+            return
+        except PermissionError:
+            if attempt >= retries - 1:
+                raise
+            time.sleep(delay * (attempt + 1))
+
+
+def _rmtree_with_retry(target: Path, retries: int = 8, delay: float = 0.05) -> None:
+    """Remove directory tree, retrying transient Windows Defender / handle locks."""
+    for attempt in range(retries):
+        try:
+            shutil.rmtree(target)
+            return
+        except PermissionError:
+            if attempt >= retries - 1:
+                raise
+            time.sleep(delay * (attempt + 1))
+
+
 def _atomic_write_text(path: Path, text: str) -> None:
     """Atomic text write with unique temp name to avoid cross-thread tmp clobber."""
     tmp = path.parent / f".{path.name}.{uuid.uuid4().hex[:8]}.tmp"
     try:
         tmp.write_text(text, encoding="utf-8")
-        tmp.replace(path)
+        _replace_with_retry(tmp, path)
     except Exception:
         try:
             tmp.unlink(missing_ok=True)
@@ -181,7 +219,7 @@ def save_live_audio(meeting_id: str, pcm: bytes, sample_rate: int = 16000, *,
             w.setsampwidth(2)
             w.setframerate(sample_rate)
             w.writeframes(pcm)
-        tmp.replace(path)
+        _replace_with_retry(tmp, path)
     except Exception:
         try:
             tmp.unlink(missing_ok=True)
@@ -306,8 +344,9 @@ def load_templates() -> list:
 
 
 def save_templates(templates: list) -> None:
-    (DATA_DIR / "templates.json").write_text(
-        json.dumps(templates, ensure_ascii=False, indent=2), encoding="utf-8"
+    _atomic_write_text(
+        DATA_DIR / "templates.json",
+        json.dumps(templates, ensure_ascii=False, indent=2),
     )
 
 
@@ -339,7 +378,7 @@ def delete_meeting(meeting_id: str) -> None:
         return
     mdir = DATA_DIR / meeting_id
     if mdir.exists():
-        shutil.rmtree(mdir)
+        _rmtree_with_retry(mdir)
 
 
 def trash_dir() -> Path:
@@ -383,7 +422,7 @@ def restore_from_trash(name: str) -> bool:
     dst = DATA_DIR / base
     if not src.is_dir() or dst.exists():
         return False
-    src.rename(dst)  # same filesystem: atomic, 9p-safe
+    _rename_with_retry(src, dst)  # same filesystem: atomic, 9p-safe
     return True
 
 
@@ -393,7 +432,7 @@ def delete_from_trash(name: str) -> bool:
     target = trash_dir() / name
     if not target.is_dir():
         return False
-    shutil.rmtree(target)
+    _rmtree_with_retry(target)
     return True
 
 
@@ -411,7 +450,7 @@ def move_to_trash(meeting_id: str) -> Path | None:
         target = td / f"{meeting_id}.{i}"
         i += 1
     # rename within DATA_DIR (same filesystem): atomic, no copymode, 9p-safe
-    mdir.rename(target)
+    _rename_with_retry(mdir, target)
     return target
 
 

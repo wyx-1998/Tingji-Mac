@@ -448,6 +448,18 @@ class YajiMCPServer:
 
 
 def run_stdio(config_path: Optional[Path] = None) -> None:
+    # Windows defaults to locale codepage (e.g. cp936) and CRLF on stdio; force UTF-8 + LF
+    for stream, kwargs in (
+        (sys.stdin, {"encoding": "utf-8", "errors": "replace"}),
+        (sys.stdout, {"encoding": "utf-8", "newline": "\n"}),
+        (sys.stderr, {"encoding": "utf-8"}),
+    ):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(**kwargs)
+            except Exception:
+                pass
     logging.basicConfig(
         level=logging.WARNING,
         stream=sys.stderr,

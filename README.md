@@ -2,7 +2,7 @@
 
 # 伢记 · 小伢儿的会议助手 (`yaji-meeting`)
 
-> 基于开源项目 [baigong-ai/Tingji](https://github.com/baigong-ai/Tingji)（MIT License）深度二次开发，面向 **腾讯会议 / 飞书会议等桌面外挂 AI 会议纪要** 场景重构的本地离线会议助手。当前已完整支持 **macOS 原生桌面伴生端**，后续将支持 **Windows 桌面端**。
+> 基于开源项目 [baigong-ai/Tingji](https://github.com/baigong-ai/Tingji)（MIT License）深度二次开发，面向 **腾讯会议 / 飞书会议等桌面外挂 AI 会议纪要** 场景重构的本地离线会议助手。现已支持 **macOS 与 Windows 双端原生桌面伴生客户端**。
 >
 > **新增核心能力（伢记 · 桌面伴生版）**：
 > - **常驻桌面小组件 + 无壳原生主窗口**（`macos-widget/`，纯 Swift + AppKit / SwiftUI / WKWebView）：默认贴在 macOS 桌面壁纸层（与系统小组件同层、不挡工作窗），支持右键切换置顶、多屏断开自动归位、单实例保护与 `LaunchAgent` 开机自启；主窗口采用 `fullSizeContentView` 无壳透明融合顶栏，彻底告别浏览器套壳感
@@ -18,9 +18,16 @@
 > open "/Applications/伢记.app"
 > ```
 >
-> **跨平台路线图**：
-> - ✅ **macOS**：原生桌面小组件 + 无壳伴生窗 + `ScreenCaptureKit` 系统声/麦双路内录
-> - 🔜 **Windows**：原生桌面伴生端 + WASAPI Loopback 系统声/麦双路内录（规划中）
+> **Windows 原生桌面端（`YajiMeeting.exe`）**：
+> ```powershell
+> powershell -ExecutionPolicy Bypass -File .\scripts\windows\setup.ps1
+> powershell -ExecutionPolicy Bypass -File .\scripts\windows\build_widget.ps1 -Launch
+> ```
+> 详见 [Windows 原生桌面版指南](docs/windows-guide.md)（仓库亦附带 GitHub Actions 云端打包模板 `scripts/windows/github-actions-windows.yml`）。
+>
+> **跨平台支持**：
+> - ✅ **macOS**：原生桌面小组件 + 无壳伴生窗 + `ScreenCaptureKit` 系统声/麦双路内录（`macos-widget/`）
+> - ✅ **Windows**：原生 WPF 桌面小组件 + WebView2 无壳伴生窗 + `WASAPI Loopback` 系统声/麦双路内录（`windows-widget/`）
 >
 > ---
 >

@@ -309,16 +309,76 @@ function promptDialog(message, defaultValue, opts) {
   });
 }
 
-// === macOS 原生无壳融合顶栏桥接（全页面共用） ===
-(function initTingjiNativeChrome() {
-  const isNative = !!(window.__tingjiFrameless && window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.tingjiWindow);
-  if (isNative && document.body) {
-    document.body.classList.add('tingji-native');
+// === 跨平台原生无壳融合顶栏与音频桥接（macOS WKWebView / Windows WebView2 共用） ===
+(function initYajiNativeBridge() {
+  const hasWebKitWin = !!(window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.tingjiWindow);
+  const hasWebKitAudio = !!(window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.tingjiAudio);
+  const hasWebView2 = !!(window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === 'function');
+
+  const isNativeWindow = !!(window.__tingjiFrameless && (hasWebKitWin || hasWebView2));
+  const hasNativeAudio = !!(window.__tingjiNativeAudio && (hasWebKitAudio || hasWebView2));
+  const platform = window.__yajiPlatform || (hasWebView2 ? 'win' : (hasWebKitWin || hasWebKitAudio ? 'mac' : 'web'));
+
+  function postWindow(action, extra) {
+    if (!isNativeWindow) return;
+    const payload = Object.assign({ action }, extra || {});
+    try {
+      if (hasWebKitWin) {
+        window.webkit.messageHandlers.tingjiWindow.postMessage(payload);
+      } else if (hasWebView2) {
+        window.chrome.webview.postMessage(Object.assign({ channel: 'window' }, payload));
+      }
+    } catch (e) {}
   }
 
-  function postWin(action) {
-    if (!isNative) return;
-    try { window.webkit.messageHandlers.tingjiWindow.postMessage({ action }); } catch (e) {}
+  function postAudio(payload) {
+    if (!hasNativeAudio || !payload) return;
+    try {
+      if (hasWebKitAudio) {
+        window.webkit.messageHandlers.tingjiAudio.postMessage(payload);
+      } else if (hasWebView2) {
+        window.chrome.webview.postMessage(Object.assign({ channel: 'audio' }, payload));
+      }
+    } catch (e) {}
+  }
+
+  window.yajiBridge = {
+    platform,
+    isNativeWindow,
+    hasNativeAudio,
+    postWindow,
+    postAudio,
+  };
+
+  function markBodyPlatform() {
+    if (!isNativeWindow || !document.body) return;
+    document.body.classList.add('tingji-native');
+    document.body.classList.add(platform === 'win' ? 'yaji-win' : 'yaji-mac');
+  }
+  markBodyPlatform();
+
+  function injectWinCaptionControls() {
+    if (!isNativeWindow || platform !== 'win') return;
+    document.querySelectorAll('.top-chrome .chrome-right').forEach((right) => {
+      if (right.querySelector('.win-caption-group')) return;
+      const group = document.createElement('div');
+      group.className = 'win-caption-group native-only';
+      group.setAttribute('role', 'group');
+      group.setAttribute('aria-label', '窗口控制');
+      group.innerHTML =
+        '<span class="win-caption-sep" aria-hidden="true"></span>' +
+        '<button class="chrome-icon-btn win-cap-btn" data-win-action="minimize" type="button" title="最小化" aria-label="最小化">' +
+          '<svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4"><line x1="2" y1="6" x2="10" y2="6"/></svg>' +
+        '</button>' +
+        '<button class="chrome-icon-btn win-cap-btn" data-win-action="toggleMaximize" type="button" title="最大化" aria-label="最大化">' +
+          '<svg class="win-ico-max" width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3"><rect x="2.2" y="2.2" width="7.6" height="7.6" rx="1"/></svg>' +
+          '<svg class="win-ico-restore hidden" width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3"><rect x="2" y="3.8" width="6.2" height="6.2" rx="0.8"/><path d="M4.2 3.8V2.5A0.8 0.8 0 0 1 5 1.7h4.5a0.8 0.8 0 0 1 0.8 0.8V7a0.8 0.8 0 0 1-0.8 0.8H8.2"/></svg>' +
+        '</button>' +
+        '<button class="chrome-icon-btn win-cap-btn win-cap-close" data-win-action="close" type="button" title="关闭窗口" aria-label="关闭窗口">' +
+          '<svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><line x1="2.5" y1="2.5" x2="9.5" y2="9.5"/><line x1="9.5" y1="2.5" x2="2.5" y2="9.5"/></svg>' +
+        '</button>';
+      right.appendChild(group);
+    });
   }
 
   function applyWindowState(st) {
@@ -334,37 +394,48 @@ function promptDialog(message, defaultValue, opts) {
       pinBtn.title = st.pinned ? '已置顶（点击取消）' : '窗口置顶';
       pinBtn.classList.toggle('active', !!st.pinned);
     }
+    const maxBtn = document.querySelector('[data-win-action="toggleMaximize"]');
+    if (maxBtn) {
+      const isMax = !!st.maximized;
+      maxBtn.title = isMax ? '还原窗口' : '最大化';
+      maxBtn.setAttribute('aria-label', isMax ? '还原窗口' : '最大化');
+      const icoMax = maxBtn.querySelector('.win-ico-max');
+      const icoRes = maxBtn.querySelector('.win-ico-restore');
+      if (icoMax) icoMax.classList.toggle('hidden', isMax);
+      if (icoRes) icoRes.classList.toggle('hidden', !isMax);
+    }
   }
 
   window.__onTingjiWindowState = applyWindowState;
 
   document.addEventListener('DOMContentLoaded', () => {
-    if (isNative) {
-      document.body.classList.add('tingji-native');
+    markBodyPlatform();
+    injectWinCaptionControls();
+    if (isNativeWindow) {
       if (window.__tingjiWindowState) applyWindowState(window.__tingjiWindowState);
-      postWin('syncState');
+      postWindow('syncState');
     }
 
     // 顶栏空白区域拖拽移动原生窗口 + 双击缩放
     document.querySelectorAll('.top-chrome').forEach(bar => {
       bar.addEventListener('mousedown', (e) => {
-        if (!isNative || e.button !== 0) return;
+        if (!isNativeWindow || e.button !== 0 || e.detail > 1) return;
         if (e.target.closest('button, a, input, select, .chrome-menu, .chrome-popover')) return;
-        postWin('startDrag');
+        postWindow('startDrag');
       });
       bar.addEventListener('dblclick', (e) => {
-        if (!isNative) return;
+        if (!isNativeWindow) return;
         if (e.target.closest('button, a, input, select, .chrome-menu, .chrome-popover')) return;
-        postWin('doubleClickTitlebar');
+        postWindow('doubleClickTitlebar');
       });
     });
 
-    // 原生窗口按钮（宽屏切换 / 置顶）
+    // 原生窗口按钮（宽屏切换 / 置顶 / Windows 最小化·最大化·关闭）
     document.querySelectorAll('[data-win-action]').forEach(btn => {
       btn.addEventListener('click', (e) => {
         e.stopPropagation();
         closeAllPopovers(false);
-        postWin(btn.dataset.winAction);
+        postWindow(btn.dataset.winAction);
       });
     });
 

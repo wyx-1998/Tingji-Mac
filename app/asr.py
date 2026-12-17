@@ -108,6 +108,36 @@ def _pick_device() -> str:
 
 def _rss_mb() -> int:
     """Current process RSS in MB (not peak — peak via getrusage never drops)."""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+                _fields_ = [
+                    ("cb", wintypes.DWORD),
+                    ("PageFaultCount", wintypes.DWORD),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t),
+                ]
+
+            counters = PROCESS_MEMORY_COUNTERS()
+            counters.cb = ctypes.sizeof(counters)
+            handle = ctypes.windll.kernel32.GetCurrentProcess()
+            ok = ctypes.windll.psapi.GetProcessMemoryInfo(
+                handle, ctypes.byref(counters), counters.cb
+            )
+            if ok:
+                return int(counters.WorkingSetSize) // (1024 * 1024)
+        except Exception:
+            return 0
+        return 0
     try:
         out = subprocess.run(
             ["ps", "-o", "rss=", "-p", str(os.getpid())],
@@ -123,12 +153,16 @@ def _release_os_memory() -> None:
 
     Without this, freed model objects leave resident pages (especially on
     macOS, where the default allocator doesn't proactively release). On
-    Linux/glibc, malloc_trim(0) returns most of them.
+    Linux/glibc, malloc_trim(0) returns most of them; on Windows, trimming
+    the process working set returns unused committed pages.
     """
     try:
         import ctypes
         if sys.platform == "darwin":
             ctypes.CDLL("libc.dylib").malloc_zone_pressure_relief(None, 0)
+        elif sys.platform == "win32":
+            handle = ctypes.windll.kernel32.GetCurrentProcess()
+            ctypes.windll.kernel32.SetProcessWorkingSetSize(handle, ctypes.c_size_t(-1), ctypes.c_size_t(-1))
         elif hasattr(ctypes, "CDLL"):
             ctypes.CDLL("libc.so.6").malloc_trim(0)
     except Exception:

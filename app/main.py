@@ -582,6 +582,19 @@ def _running_port() -> int:
 
 def _who_uses_port(port: int) -> str | None:
     try:
+        if os.name == "nt":
+            out = subprocess.run(
+                ["netstat", "-ano", "-p", "TCP"],
+                capture_output=True, text=True, timeout=3,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+            )
+            suffix = f":{port}"
+            matches = []
+            for ln in out.stdout.splitlines():
+                parts = ln.split()
+                if len(parts) >= 5 and parts[1].endswith(suffix) and parts[3].upper() == "LISTENING":
+                    matches.append(f"TCP {parts[1]} LISTENING PID={parts[4]}")
+            return "\n".join(matches[:5]) if matches else None
         out = subprocess.run(
             ["lsof", "-iTCP:%d" % port, "-sTCP:LISTEN", "-n", "-P"],
             capture_output=True, text=True, timeout=3,

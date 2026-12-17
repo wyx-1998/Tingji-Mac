@@ -1,0 +1,75 @@
+name: Windows CI & Desktop Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-windows-desktop:
+    name: Build YajiMeeting.exe (win-x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Restore & Publish single-file win-x64 desktop app
+        shell: pwsh
+        run: |
+          dotnet publish windows-widget/YajiMeeting.csproj `
+            -c Release `
+            -r win-x64 `
+            --self-contained true `
+            -p:PublishSingleFile=true `
+            -p:IncludeNativeLibrariesForSelfExtract=true `
+            -p:EnableCompressionInSingleFile=true `
+            -o dist/YajiMeeting
+
+      - name: Verify executable produced
+        shell: pwsh
+        run: |
+          $exe = Get-Item dist/YajiMeeting/YajiMeeting.exe
+          Write-Host "Built $($exe.FullName) ($([math]::Round($exe.Length / 1MB, 2)) MB)"
+
+      - name: Upload YajiMeeting-win-x64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: YajiMeeting-win-x64
+          path: dist/YajiMeeting/
+          retention-days: 30
+
+  test-backend-windows:
+    name: Python Backend & Frontend Checks (Windows)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install lightweight test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install fastapi "uvicorn[standard]" python-multipart openai pyyaml numpy python-docx pytest pytest-asyncio httpx
+
+      - name: Run full pytest suite on Windows
+        env:
+          PYTHONUTF8: "1"
+        run: pytest -q
+
+      - name: Check frontend JS syntax
+        shell: pwsh
+        run: |
+          foreach ($f in Get-ChildItem static\*.js | Where-Object { $_.Name -ne "marked.min.js" }) {
+            node --check $f.FullName
+          }
