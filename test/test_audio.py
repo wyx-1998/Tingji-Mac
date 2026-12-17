@@ -33,7 +33,8 @@ def test_convert_to_wav_invokes_ffmpeg(tmp_path):
 
 
 def test_get_duration_ms(tmp_path):
-    with mock.patch("subprocess.run") as run:
+    with mock.patch("app.audio.ensure_ffmpeg"), \
+         mock.patch("subprocess.run") as run:
         run.return_value = mock.MagicMock(
             stdout=json.dumps({"streams": [{"duration": "65.5"}]})
         )

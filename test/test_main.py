@@ -1,6 +1,7 @@
 import io
 import json
 import time
+from pathlib import Path
 from unittest import mock
 
 import pytest
@@ -95,7 +96,7 @@ def test_delete_meeting_keep_moves_to_trash(client):
     moved = list(trash.iterdir())
     assert len(moved) == 1
     assert (moved[0] / "meta.json").exists()
-    assert body["trash_path"].endswith("回收站/" + moved[0].name)
+    assert Path(body["trash_path"]).parts[-2:] == ("回收站", moved[0].name)
 
 
 def test_delete_meeting_full_removes_files(client):

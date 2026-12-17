@@ -67,7 +67,7 @@ def _atomic_write_text(path: Path, text: str) -> None:
     """Atomic text write with unique temp name to avoid cross-thread tmp clobber."""
     tmp = path.parent / f".{path.name}.{uuid.uuid4().hex[:8]}.tmp"
     try:
-        tmp.write_text(text, encoding="utf-8")
+        tmp.write_text(text, encoding="utf-8", newline="\n")
         _replace_with_retry(tmp, path)
     except Exception:
         try:

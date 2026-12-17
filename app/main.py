@@ -41,8 +41,17 @@ logging.basicConfig(
 if install_dns_hosts():
     log.info("dns_hosts.txt loaded")
 
+BASE_DIR = Path(__file__).resolve().parent.parent
+STATIC_DIR = BASE_DIR / "static"
+
 CONFIG_PATH = Path("config.yaml")
-config: Config = load_config(str(CONFIG_PATH)) if CONFIG_PATH.exists() else None
+_EXAMPLE_CONFIG_PATH = BASE_DIR / "config.yaml.example"
+if CONFIG_PATH.exists():
+    config: Config = load_config(str(CONFIG_PATH))
+elif _EXAMPLE_CONFIG_PATH.exists():
+    config = load_config(str(_EXAMPLE_CONFIG_PATH))
+else:
+    config = None
 if config is not None:
     storage.set_data_dir(config.storage.data_dir)
 
@@ -51,9 +60,6 @@ if config is not None:
 # for "what's running right now".
 _RUNNING_PORT = config.server.port if config else 8000
 _RUNNING_HOST = config.server.host if config else "0.0.0.0"
-
-BASE_DIR = Path(__file__).resolve().parent.parent
-STATIC_DIR = BASE_DIR / "static"
 
 # Active pipeline statuses — idle watcher won't unload while any is in flight.
 _BUSY_STATUSES = {"pending", "converting", "asr_running", "live_recording",
@@ -883,20 +889,20 @@ async def export(
             raise HTTPException(400, "会议尚未整理，无 md 可导出（请先用 txt/srt 或完成整理）")
         text = _apply_speaker_names_to_md(processed_path.read_text(encoding="utf-8"), names)
         path = mdir / "export.md"
-        path.write_text(text, encoding="utf-8")
+        path.write_text(text, encoding="utf-8", newline="\n")
         return FileResponse(path, media_type="text/markdown", filename=path.name)
 
     if format == "txt":
         text = _to_plain_text(data["raw"], names, include_speakers=speakers,
                               include_timestamps=timestamps)
         path = mdir / "export.txt"
-        path.write_text(text, encoding="utf-8")
+        path.write_text(text, encoding="utf-8", newline="\n")
         return FileResponse(path, media_type="text/plain", filename=path.name)
 
     if format == "srt":
         text = _to_srt(data["raw"], names, include_speakers=speakers)
         path = mdir / "export.srt"
-        path.write_text(text, encoding="utf-8")
+        path.write_text(text, encoding="utf-8", newline="\n")
         return FileResponse(path, media_type="application/x-subrip", filename=path.name)
 
     if format == "docx":
@@ -914,7 +920,7 @@ async def export(
             raise HTTPException(400, "会议尚无纪要，请先「开始整理」生成总结")
         if format == "minutes":
             path = mdir / "export-minutes.md"
-            path.write_text(md_text, encoding="utf-8")
+            path.write_text(md_text, encoding="utf-8", newline="\n")
             return FileResponse(path, media_type="text/markdown", filename=path.name)
         blob = _md_to_docx_bytes(md_text, f"{title} · 纪要")
         return Response(blob, media_type=_DOCX_MEDIA,
