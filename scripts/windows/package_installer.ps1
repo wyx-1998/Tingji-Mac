@@ -7,7 +7,7 @@
     - Inno Setup 标准安装向导（免管理员权限，双击下一步即可用）
 #>
 param(
-    [string]$Version = "0.7.0",
+    [string]$Version = "0.8.1",
     [switch]$SkipInnoSetup
 )
 

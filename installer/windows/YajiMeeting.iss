@@ -3,7 +3,7 @@
 ; 用户会议数据、模型与配置保存在 %LOCALAPPDATA%\YajiMeeting（升级或卸载不会丢失）
 
 #ifndef AppVersion
-  #define AppVersion "0.7.0"
+  #define AppVersion "0.8.1"
 #endif
 #ifndef StageDir
   #define StageDir "..\..\dist\stage"

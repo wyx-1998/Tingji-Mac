@@ -11,7 +11,7 @@ Windows 版原生桌面端（`windows-widget/`）基于 **.NET 8 WPF + Edge WebV
 
 ## 一、推荐方式：直接下载一键安装包（免命令行 / 免装 Python & ffmpeg）
 
-1. 前往仓库的 [Releases 页面](https://github.com/wyx-1998/yaji-meeting/releases) 或 **Actions → Windows CI & Desktop Build → Artifacts**，下载 **`YajiMeeting-Setup-0.7.0-win-x64.exe`**。
+1. 前往仓库的 [Releases 页面](https://github.com/wyx-1998/yaji-meeting/releases) 或 **Actions → Windows CI & Desktop Build → Artifacts**，下载 **`YajiMeeting-Setup-0.8.1-win-x64.exe`**。
 2. 双击运行安装向导（**无需管理员权限**，默认安装到 `%LOCALAPPDATA%\Programs\YajiMeeting`），内置：
    - `YajiMeeting.exe`（WPF + WebView2 + WASAPI 双路系统内录桌面端）
    - 独立 Python 3.11 + FunASR + PyTorch CPU + FastAPI 后端
