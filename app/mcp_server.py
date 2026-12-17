@@ -23,7 +23,7 @@ log = logging.getLogger("yaji.mcp")
 
 SERVER_INFO = {
     "name": "yaji-meeting",
-    "version": "0.8.1",
+    "version": "0.8.2",
 }
 
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")

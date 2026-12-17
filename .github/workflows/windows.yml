@@ -10,7 +10,7 @@ on:
     inputs:
       version:
         description: "Installer version string"
-        default: "0.8.1"
+        default: "0.8.2"
         required: false
 
 permissions:
@@ -68,7 +68,7 @@ jobs:
             if ("${{ github.ref_type }}" -eq "tag") {
               $ver = "${{ github.ref_name }}".TrimStart("v")
             } else {
-              $ver = "0.8.1"
+              $ver = "0.8.2"
             }
           }
           pwsh -File .\scripts\windows\package_installer.ps1 -Version $ver

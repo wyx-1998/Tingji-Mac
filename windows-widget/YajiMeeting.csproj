@@ -10,7 +10,7 @@
     <AssemblyName>YajiMeeting</AssemblyName>
     <RootNamespace>YajiMeeting</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>
-    <Version>0.8.1</Version>
+    <Version>0.8.2</Version>
     <Product>伢记 · 小伢儿的会议助手</Product>
     <Description>Local offline meeting transcription &amp; AI minutes companion for Windows</Description>
   </PropertyGroup>

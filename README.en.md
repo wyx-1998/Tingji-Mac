@@ -18,14 +18,14 @@ Built on [FunASR](https://github.com/modelscope/FunASR) (speech recognition + sp
 - **Topic timeline (v0.7)** — a second timeline under the speaker bar splits the meeting into topic segments (background / question / discussion / conclusion / action / small-talk); click a segment to jump, playback highlights the current topic. The LLM proposes segments, humans can correct them (rename / rephase / adjust boundary / delete), and manual edits survive re-running the polish
 - **Raw ↔ polished compare** — side-by-side columns aligned by timestamp; hover highlights, click seeks, playback stays in sync
 - **Manual correction + hotwords** — double-click a sentence to fix recognition errors; optionally add it as a hotword to improve accuracy next time
-- **One-click polish** — turns colloquial raw text into fluent prose, then generates structured minutes (summary / decisions / action items / open questions); optionally pick a summary template and fill in meeting background + common terms first
+- **One-click minutes** — choose a template and add context or common terms. Read and copy the minutes while the transcript is being polished.
 - **Summary templates** — built-in General / Weekly / Interview / Project, plus custom (background, common terms, summary direction / content / framework) for different meeting types
 - **Live log** — progress bar + ASR device (GPU name) / model / per-chunk timing; warns when nothing updates for >15s so you can tell if it's stuck
 - **Bring-your-own LLM** — local Ollama, or any OpenAI-compatible API (GLM / DeepSeek / Qwen / Kimi / OpenAI …)
 - **Configure everything in the browser** — data directory, LLM, hotwords, summary templates are all set via the web UI, no file editing
 - **Export** `.md` / `.txt` / `.srt` (md export uses real speaker names)
-- **Live streaming transcription** — open the microphone during a meeting; a mid-meeting disconnect (machine sleep, tab suspension, network blip) auto-reconnects, and the server keeps the session alive for a 10-minute grace window so recording resumes seamlessly with the gap padded by silence to keep the timeline aligned; when stopped, the transcript + audio are saved and shown immediately, then a background second pass upgrades them with accurate timestamps and speaker labels; after that, the same proofread → polish → summarize pipeline as uploads. Standard mode (built-in engine, all platforms). Enhanced mode (GPU engine) is shelved for now; the live page ships Standard mode only
-- **Meeting library management** — tag meetings and filter by tag, rename any finished meeting, delete to trash or permanently; the trash view can restore or permanently delete
+- **Live streaming transcription** — the built-in engine supports automatic reconnection within a 10-minute grace period. Gaps are padded with silence. When recording stops, audio and text are saved immediately. A second pass refines timestamps and speaker labels before the minutes are generated.
+- **Meeting library** — filter by tag, move meetings to the trash, restore them or permanently delete them. Rename a meeting from the list or click its title on the detail page, even during recording or processing.
 - **Edit the minutes afterwards** — both the polished text and the summary can be edited and saved (the summary supports per-section structured editing as well as plain markdown)
 - **Resume stuck tasks** — if a restart leaves a task stuck, click "Resume task" on the detail page; an optional hourly cron can do it automatically
 - **Runs locally** — recordings and results never leave your machine
@@ -126,9 +126,9 @@ A watcher checks every 60 s, so worst case add ~60 s. In a hurry, hit "Release m
 
 Don't judge "did unload work" by macOS RSS — check the model-state field in Settings → Service, or the `FunASR models unloaded (idle)` log line.
 
-## Project status (v0.7.1)
+## Project status (v0.8.2)
 
-The core pipeline works: upload → recognition (with speaker diarization + timestamps) → proofread → one-click polish + structured minutes (items timestamped) + topic timeline + personal notes; the meeting library supports tags, rename, delete, and trash restore; live streaming transcription (standard mode) is available.
+The meeting list and detail page show when the minutes are ready and how many transcript sections have been processed. If a section times out, the original text is kept and processing continues. After a restart, interrupted tasks reuse saved minutes, topics and completed sections.
 
 **New in v0.7.1 (live-save reliability)**:
 - **Transcript the moment the meeting ends** — when a live session stops or the connection drops, the audio + streaming transcript are saved and shown immediately; an offline second pass then runs in the background (status shows "Recognizing") and the page auto-reloads with the refined transcript (accurate timestamps + speaker labels) when it finishes. The proofread → polish → summarize flow is unchanged
