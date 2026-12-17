@@ -306,8 +306,25 @@ async def _run_polish(task_id, meeting_id, cfg) -> None:
     def on_quality(info):
         quality.update(info)
     t0 = time.time()
-    md = await loop.run_in_executor(None, llm.polish, sentences, cfg.llm, _log_cb(meeting_id), on_prog, ctx, hint, on_quality)
+    ckpt = storage.meeting_dir(meeting_id) / ".polish_cache.json"
+
+    def _call_polish():
+        try:
+            return llm.polish(
+                sentences, cfg.llm, _log_cb(meeting_id), on_prog, ctx, hint, on_quality,
+                checkpoint_path=ckpt,
+            )
+        except TypeError:
+            return llm.polish(
+                sentences, cfg.llm, _log_cb(meeting_id), on_prog, ctx, hint, on_quality,
+            )
+
+    md = await loop.run_in_executor(None, _call_polish)
     storage.save_processed(meeting_id, md)
+    try:
+        ckpt.unlink(missing_ok=True)
+    except Exception:
+        pass
     if quality.get("flagged"):
         msg = (f"整理稿与原文几乎一致（{quality['flagged']}/{quality['total']} 段相似度 "
                f"{quality['similarity']:.0%}），模型疑似未实际整理。"
@@ -322,10 +339,13 @@ async def _run_polish(task_id, meeting_id, cfg) -> None:
 
 async def _run_summarize(task_id, meeting_id, cfg) -> None:
     storage.update_meta(meeting_id, status="llm_summarizing")
-    update(task_id, status="llm_summarizing", step="LLM 总结", progress=POLISH_END)
+    update(task_id, status="llm_summarizing", step="生成终版 AI 纪要", progress=POLISH_START)
     data = storage.get_meeting(meeting_id)
-    processed = data["processed"] or ""
-    meta = data.get("meta") or {}
+    processed = (data.get("processed") or "").strip() if data else ""
+    if not processed and data and data.get("raw") and data["raw"].get("sentences"):
+        # 允许先于整篇润色直接基于带说话人的 raw.json 优先生成终版 AI 纪要，不让长会议润色卡住纪要
+        processed = llm.format_chunk(data["raw"]["sentences"])
+    meta = (data.get("meta") or {}) if data else {}
     ctx = meta.get("meeting_context") or ""
     hint = _resolve_template_hint(meta.get("template") or "")
     loop = asyncio.get_running_loop()
@@ -337,14 +357,16 @@ async def _run_summarize(task_id, meeting_id, cfg) -> None:
     else:
         storage.save_summary(meeting_id, result)
         storage.save_summary_json(meeting_id, None)
+    # 终版纪要一落盘立刻摘掉「初版」标记，用户马上就能看终版纪要
+    storage.update_meta(meeting_id, live_minutes_draft=False)
     _record_timing(meeting_id, "summarize", time.time() - t0)
     update(task_id, progress=SUMMARY_END)
 
 
 async def _run_topics(task_id, meeting_id, cfg, force: bool = False) -> None:
-    """3.3 议题时间轴：整理流程的收尾阶段（也可单独触发）。挂在 summarize 之后、
-    非交互等待；失败只记 warn 不影响纪要与 done 状态。用户手动编辑过（manual）
-    则跳过，除非显式 force（详情页「重新生成」确认覆盖）。"""
+    """3.3 议题时间轴：整理流程的收尾阶段（也可单独触发）。
+    失败只记 warn 不影响纪要与 done 状态。已有分段（无论手动还是上次已生成）
+    在非 force 重试/续跑时跳过，避免浪费 LLM 调用。"""
     data = storage.get_meeting(meeting_id)
     if not data:
         return
@@ -352,9 +374,13 @@ async def _run_topics(task_id, meeting_id, cfg, force: bool = False) -> None:
     if not sentences:
         return
     existing = storage.load_topics(meeting_id)
-    if existing and existing.get("manual") and not force:
-        append_log(meeting_id, "info", "议题时间轴已有手动修改，跳过自动生成（如需覆盖请在详情页点「重新生成」）")
-        return
+    if existing and not force:
+        if existing.get("manual"):
+            append_log(meeting_id, "info", "议题时间轴已有手动修改，跳过自动生成（如需覆盖请在详情页点「重新生成」）")
+            return
+        if existing.get("segments"):
+            append_log(meeting_id, "info", f"议题时间轴已存在（{len(existing['segments'])} 段），跳过重复生成")
+            return
     cur_status = (data.get("meta") or {}).get("status")
     parallel_mode = (task_id in _parallel_topic_tasks) or cur_status in ("llm_polishing", "llm_summarizing")
     if not parallel_mode:
@@ -390,15 +416,9 @@ async def retry_llm(meeting_id: str, cfg, task_id: Optional[str] = None) -> str:
         task_id = register_task(meeting_id)["task_id"]
     claim_meeting_task(meeting_id, task_id)
     _parallel_topic_tasks.add(task_id)
-    # P1: polish+summarize 走外部 LLM（无模型单例互斥），不需要 _asr_lock；多会议可并发整理。
-    # 提速：topics 仅依赖 raw.json，与 polish→summarize 并行执行，隐藏议题分段耗时。
+    # 优先级优化：先出「终版 AI 纪要」，再补「议题时间轴」与「分段逐字稿润色」，
+    # 避免长会议 7-15 段逐字稿润色阻塞用户查看终版纪要；内网/本机模型严格串行防排队雪崩。
     try:
-        async def _polish_then_summarize():
-            await _run_polish(task_id, meeting_id, cfg)
-            if not is_current_meeting_task(meeting_id, task_id):
-                return
-            await _run_summarize(task_id, meeting_id, cfg)
-
         async def _safe_topics():
             try:
                 await _run_topics(task_id, meeting_id, cfg)
@@ -406,14 +426,31 @@ async def retry_llm(meeting_id: str, cfg, task_id: Optional[str] = None) -> str:
                 # 议题分段是渐进增强：失败不拖垮整理结果
                 append_log(meeting_id, "warn", f"议题时间轴生成出错（不影响纪要）：{e}")
 
-        await asyncio.gather(_polish_then_summarize(), _safe_topics())
+        serial = llm.is_serial_llm(getattr(cfg, "llm", None) if cfg is not None else None)
+        if serial:
+            await _run_summarize(task_id, meeting_id, cfg)
+            if not is_current_meeting_task(meeting_id, task_id):
+                update(task_id, status="done", progress=100, step="已被更新任务替代")
+                return task_id
+            await _safe_topics()
+            if not is_current_meeting_task(meeting_id, task_id):
+                update(task_id, status="done", progress=100, step="已被更新任务替代")
+                return task_id
+            await _run_polish(task_id, meeting_id, cfg)
+        else:
+            await asyncio.gather(_run_summarize(task_id, meeting_id, cfg), _safe_topics())
+            if not is_current_meeting_task(meeting_id, task_id):
+                update(task_id, status="done", progress=100, step="已被更新任务替代")
+                return task_id
+            await _run_polish(task_id, meeting_id, cfg)
+
         if not is_current_meeting_task(meeting_id, task_id):
             update(task_id, status="done", progress=100, step="已被更新任务替代")
             return task_id
         storage.update_meta(meeting_id, status="done", error=None, live_minutes_draft=False)
         update(task_id, status="done", progress=100, step="完成")
         _log_stage_summary(meeting_id, "整理完成",
-                           ("convert", "转换"), ("asr", "识别"), ("polish", "整理"), ("summarize", "总结"))
+                           ("convert", "转换"), ("asr", "识别"), ("summarize", "总结"), ("polish", "整理"))
     except Exception as e:
         if is_current_meeting_task(meeting_id, task_id):
             storage.update_meta(meeting_id, status="error", error=str(e))

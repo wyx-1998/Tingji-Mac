@@ -143,15 +143,15 @@ header { flex-shrink: 0; }
   color: var(--ink-faint);
 }
 
-/* 说话人条：D01 限高两行内滚 + D07 独立按钮键盘可达 */
+/* 说话人条：D01 限高三行内滚（约 9 位说话人不截半行）+ D07 独立按钮键盘可达 */
 .speakers-bar {
   display: flex;
   gap: 6px;
   flex-wrap: wrap;
   align-items: center;
-  max-height: 70px;
+  max-height: 98px;
   overflow-y: auto;
-  padding-right: 2px;
+  padding: 1px 2px 2px 0;
 }
 .speakers-bar .label {
   font-size: 11.5px;

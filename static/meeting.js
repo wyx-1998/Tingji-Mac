@@ -1929,7 +1929,17 @@ function pollStatusIfProcessing() {
       statusPollFails = 0;
       const data = await r.json();
       const st = (data.meta || {}).status;
+      const wasDraft = liveMinutesDraft;
       liveMinutesDraft = !!(data.meta && data.meta.live_minutes_draft);
+      if (wasDraft && !liveMinutesDraft) {
+        if (editingTab) {
+          pendingReloadAfterEdit = true;
+          updateLiveDraftBanner();
+        } else {
+          location.reload();
+          return;
+        }
+      }
       if (st && st !== currentStatus) {
         currentStatus = st;
         const metaEl = document.getElementById('m-meta');

@@ -204,3 +204,45 @@ def test_asr_sets_numba_workqueue_and_patches_cluster_backend():
         # Lightweight CI without funasr installed still exercises the graceful skip path
         pass
 
+
+def test_private_api_url_detection_and_polish_checkpoint(tmp_path, monkeypatch):
+    from app import llm
+    from app.config import APIConfig, LLMConfig, OllamaConfig
+
+    assert llm.is_private_api_url("http://172.20.1.91:3333/v1") is True
+    assert llm.is_private_api_url("http://192.168.1.10:8080/v1") is True
+    assert llm.is_private_api_url("http://127.0.0.1:11434/v1") is True
+    assert llm.is_private_api_url("https://api.deepseek.com/v1") is False
+
+    cfg = LLMConfig(
+        mode="api",
+        api=APIConfig(base_url="http://172.20.1.91:3333/v1", api_key="k", model="m"),
+        ollama=OllamaConfig(base_url="http://localhost:11434/v1", model="q", api_key="ollama"),
+        polish_chunk_minutes=1,
+        temperature=0.3,
+        max_retries=0,
+    )
+    assert llm.is_serial_llm(cfg) is True
+
+    sents = [
+        {"start": 0, "end": 30000, "spk": 0, "text": "第一段内容"},
+        {"start": 90000, "end": 120000, "spk": 1, "text": "第二段内容"},
+    ]
+    ckpt = tmp_path / ".polish_cache.json"
+    calls = {"n": 0}
+
+    def fake_chat(prompt, _cfg, json_mode=False):
+        calls["n"] += 1
+        return f"## 说话人 0 [0:00]\n已整理-{calls['n']}"
+
+    monkeypatch.setattr(llm, "_chat_retry", fake_chat)
+    out1 = llm.polish(sents, cfg, checkpoint_path=ckpt)
+    assert calls["n"] == 2
+    assert ckpt.exists()
+
+    # Re-running with existing checkpoint reuses both cached chunks without extra LLM calls
+    out2 = llm.polish(sents, cfg, checkpoint_path=ckpt)
+    assert calls["n"] == 2
+    assert out2 == out1
+
+

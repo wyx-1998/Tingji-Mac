@@ -1,11 +1,14 @@
 import difflib
+import ipaddress
 import json
 import logging
 import re
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
 
 from openai import OpenAI
 
@@ -85,10 +88,53 @@ LIVE_MINUTES_PROMPT = """你是一位实时会议纪要助手。会议正在进�
 """
 
 
+API_REQUEST_TIMEOUT_S = 180.0
+
+
+def is_private_api_url(url: str) -> bool:
+    """Return True when the configured API endpoint is localhost or a LAN/private IP.
+
+    Self-hosted LAN LLM servers (e.g. 172.x / 192.168.x / 10.x / localhost)
+    typically share a single GPU; flooding them with 3-4 concurrent long-context
+    requests thrashes KV cache and stretches latency by 5-10x.
+    """
+    try:
+        host = (urllib.parse.urlparse(url or "").hostname or "").strip().lower()
+    except Exception:
+        return False
+    if not host:
+        return False
+    if host in ("localhost", "ip6-localhost") or host.endswith(".local") or host.endswith(".lan"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+        return ip.is_private or ip.is_loopback or ip.is_link_local
+    except ValueError:
+        return False
+
+
+def is_serial_llm(cfg: LLMConfig | None) -> bool:
+    if cfg is None:
+        return False
+    if cfg.mode != "api":
+        return True
+    return is_private_api_url(getattr(cfg.api, "base_url", ""))
+
+
 def _client(cfg: LLMConfig) -> OpenAI:
     if cfg.mode == "api":
-        return OpenAI(base_url=cfg.api.base_url, api_key=cfg.api.api_key)
-    return OpenAI(base_url=cfg.ollama.base_url, api_key=cfg.ollama.api_key)
+        return OpenAI(
+            base_url=cfg.api.base_url,
+            api_key=cfg.api.api_key,
+            timeout=API_REQUEST_TIMEOUT_S,
+            max_retries=0,
+        )
+    return OpenAI(
+        base_url=cfg.ollama.base_url,
+        api_key=cfg.ollama.api_key,
+        timeout=API_REQUEST_TIMEOUT_S,
+        max_retries=0,
+    )
 
 
 def _model_name(cfg: LLMConfig) -> str:
@@ -284,7 +330,7 @@ def _similarity(a: str, b: str) -> float:
     return difflib.SequenceMatcher(None, na, nb).ratio()
 
 
-def polish(sentences: list[dict], cfg: LLMConfig, on_log=None, on_progress=None, meeting_context: str = "", template_hint: str = "", on_quality=None) -> str:
+def polish(sentences: list[dict], cfg: LLMConfig, on_log=None, on_progress=None, meeting_context: str = "", template_hint: str = "", on_quality=None, checkpoint_path: Path | None = None) -> str:
     def _log(level, msg):
         if on_log:
             try:
@@ -294,10 +340,37 @@ def polish(sentences: list[dict], cfg: LLMConfig, on_log=None, on_progress=None,
     chunks = chunk_sentences(sentences, cfg.polish_chunk_minutes)
     ctx = _context_block(meeting_context) + (template_hint or "")
     _log("info", f"整理: 共 {len(chunks)} 段, 模型 {_model_name(cfg)}")
-    outputs = [None] * len(chunks)
+    outputs: list[str | None] = [None] * len(chunks)
     flagged = []
 
+    # 断点续传：加载同一会议上次已完成的分段整理缓存（仅当分段总数一致时复用）
+    cached_chunks: dict[str, str] = {}
+    if checkpoint_path and checkpoint_path.exists():
+        try:
+            saved = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+            if isinstance(saved, dict) and saved.get("total") == len(chunks) and isinstance(saved.get("chunks"), dict):
+                cached_chunks = {str(k): str(v) for k, v in saved["chunks"].items() if isinstance(v, str) and v.strip()}
+        except Exception:
+            cached_chunks = {}
+
+    def _save_checkpoint():
+        if not checkpoint_path:
+            return
+        try:
+            payload = {
+                "total": len(chunks),
+                "chunks": {str(idx): val for idx, val in enumerate(outputs) if isinstance(val, str) and val.strip()},
+            }
+            tmp = checkpoint_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8", newline="\n")
+            tmp.replace(checkpoint_path)
+        except Exception:
+            pass
+
     def _polish_one(i: int, chunk: list[dict]):
+        if str(i) in cached_chunks:
+            _log("info", f"第 {i+1}/{len(chunks)} 段复用上次已整理缓存")
+            return i, cached_chunks[str(i)], None
         t0 = time.time()
         _log("info", f"整理第 {i+1}/{len(chunks)} 段 ...")
         src = format_chunk(chunk)
@@ -316,7 +389,8 @@ def polish(sentences: list[dict], cfg: LLMConfig, on_log=None, on_progress=None,
         _log("info", f"整理第 {i+1}/{len(chunks)} 段完成 ({time.time()-t0:.1f}s)")
         return i, out, flag_item
 
-    if cfg.mode == "api" and len(chunks) > 1:
+    use_parallel = cfg.mode == "api" and len(chunks) > 1 and not is_serial_llm(cfg)
+    if use_parallel:
         done_count = 0
         workers = min(3, len(chunks))
         _log("info", f"API 模式开启 {workers} 路并发分段整理")
@@ -325,6 +399,7 @@ def polish(sentences: list[dict], cfg: LLMConfig, on_log=None, on_progress=None,
             for fut in as_completed(futs):
                 idx, out, flag_item = fut.result()
                 outputs[idx] = out
+                _save_checkpoint()
                 if flag_item is not None:
                     flagged.append(flag_item)
                 done_count += 1
@@ -334,9 +409,12 @@ def polish(sentences: list[dict], cfg: LLMConfig, on_log=None, on_progress=None,
                     except Exception:
                         pass
     else:
+        if cfg.mode == "api" and len(chunks) > 1:
+            _log("info", "内网/自部署模型接口：串行分段整理（避免并发排队超时）")
         for i, chunk in enumerate(chunks):
             idx, out, flag_item = _polish_one(i, chunk)
             outputs[idx] = out
+            _save_checkpoint()
             if flag_item is not None:
                 flagged.append(flag_item)
             if on_progress:
@@ -578,7 +656,7 @@ def summarize(processed_md: str, cfg: LLMConfig, on_log=None, meeting_context: s
             return i, None, e
 
     last_err = None
-    if cfg.mode == "api" and len(chunks) > 1:
+    if cfg.mode == "api" and len(chunks) > 1 and not is_serial_llm(cfg):
         with ThreadPoolExecutor(max_workers=min(3, len(chunks))) as pool:
             futs = [pool.submit(_sum_one, i, c) for i, c in enumerate(chunks)]
             for fut in as_completed(futs):
