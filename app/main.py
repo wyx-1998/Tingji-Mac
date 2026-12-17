@@ -16,6 +16,8 @@ from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 
+os.environ.setdefault("NUMBA_THREADING_LAYER", "workqueue")
+
 import yaml
 
 from fastapi import (
@@ -111,6 +113,37 @@ def _idle_check(threshold_s: int) -> bool:
     return False
 
 
+async def _auto_resume_interrupted_meetings() -> None:
+    """Recover meetings left in mid-flight states (e.g. asr_running / llm_*)
+    after a process restart, so they never stay permanently stuck."""
+    try:
+        await asyncio.sleep(2.5)
+        if config is None or os.environ.get("PYTEST_CURRENT_TEST"):
+            return
+        for meta in storage.list_meetings():
+            mid = meta.get("id")
+            status = meta.get("status")
+            if not mid or status not in {"pending", "converting", "asr_running", "llm_polishing", "llm_summarizing", "llm_topics"}:
+                continue
+            if any(st.get("meeting_id") == mid and st.get("status") in _BUSY_STATUSES for st in tasks._tasks.values()):
+                continue
+            live_wav_ready = (storage.meeting_dir(mid) / "audio_live.wav").exists()
+            live_refinable = meta.get("live_refined") is False and live_wav_ready
+            if status in {"pending", "converting", "asr_running"}:
+                action = tasks.recover_live if live_refinable else tasks.run_pipeline
+                state = tasks.register_task(mid)
+                log.info("auto-resuming interrupted meeting %s (status=%s, action=%s)", mid, status, action.__name__)
+                asyncio.create_task(action(mid, config, state["task_id"]))
+            else:
+                log.info("auto-resuming interrupted LLM stage for %s (status=%s)", mid, status)
+                tid = tasks.register_task(mid)["task_id"]
+                asyncio.create_task(tasks.retry_llm(mid, config, task_id=tid))
+    except asyncio.CancelledError:
+        return
+    except Exception as e:
+        log.warning("startup auto-resume failed: %s", e)
+
+
 @asynccontextmanager
 async def lifespan(app):
     if config is not None and getattr(config.server, "lan_token", False):
@@ -119,14 +152,17 @@ async def lifespan(app):
             log.info("LAN 访问令牌已启用：局域网浏览器请带令牌访问，如 http://<本机IP>:%s/?token=%s",
                      _RUNNING_PORT, tok)
     watcher = asyncio.create_task(_idle_watcher())
+    resumer = asyncio.create_task(_auto_resume_interrupted_meetings())
     try:
         yield
     finally:
         watcher.cancel()
-        try:
-            await watcher
-        except asyncio.CancelledError:
-            pass
+        resumer.cancel()
+        for t in (watcher, resumer):
+            try:
+                await t
+            except asyncio.CancelledError:
+                pass
 
 
 app = FastAPI(title="FunASR Meeting Transcription", lifespan=lifespan)

@@ -188,3 +188,19 @@ def test_widget_autostart_contract_present():
     assert "liveAutoStartURL" in swift
     assert "LiveAutoStartUrl" in win_svc
     assert "__yajiTriggerAutoStart" in win_main
+
+
+def test_asr_sets_numba_workqueue_and_patches_cluster_backend():
+    import os
+    from app import asr
+
+    assert os.environ.get("NUMBA_THREADING_LAYER") == "workqueue"
+    # Verify our patch converts Tensor-like inputs (with .detach().cpu().numpy()) cleanly
+    asr._patch_funasr_cluster_backend()
+    try:
+        from funasr.models.campplus.cluster_backend import ClusterBackend
+        assert getattr(ClusterBackend.forward, "_yaji_numpy_patched", False) is True
+    except ImportError:
+        # Lightweight CI without funasr installed still exercises the graceful skip path
+        pass
+

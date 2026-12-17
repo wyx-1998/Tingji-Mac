@@ -227,6 +227,7 @@ public sealed class ServiceManager : IDisposable
                 psi.Environment["PYTHONUTF8"] = "1";
                 psi.Environment["PYTHONIOENCODING"] = "utf-8";
                 psi.Environment["PYTHONNOUSERSITE"] = "1";
+                psi.Environment["NUMBA_THREADING_LAYER"] = "workqueue";
                 if (IsInstalledMode)
                 {
                     psi.Environment["YAJI_CONFIG"] = ConfigFilePath;

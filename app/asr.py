@@ -7,6 +7,11 @@ import time
 from pathlib import Path
 from threading import Lock
 
+# Prevent Numba's default OpenMP threading layer (used by UMAP in FunASR CAM++
+# speaker clustering on >25min meetings) from colliding with PyTorch/sklearn
+# libomp.dylib and causing SIGSEGV on macOS/Windows.
+os.environ.setdefault("NUMBA_THREADING_LAYER", "workqueue")
+
 from app.config import ASRConfig
 
 log = logging.getLogger(__name__)
@@ -214,6 +219,39 @@ def status() -> dict:
     }
 
 
+_cluster_patched = False
+
+
+def _patch_funasr_cluster_backend() -> None:
+    """Fix upstream FunASR ClusterBackend + umap-learn + NumPy 2.x incompatibility:
+    on long recordings (>=2048 speaker frames, ~25+ min), FunASR passes a
+    torch.Tensor directly to umap.UMAP.fit_transform(X), where NumPy 2.x raises
+    `TypeError: Cannot interpret 'torch.float32' as a data type`. Converting X
+    to a CPU numpy float32 array before clustering resolves it cleanly.
+    """
+    global _cluster_patched
+    if _cluster_patched:
+        return
+    try:
+        from funasr.models.campplus.cluster_backend import ClusterBackend
+        orig_forward = ClusterBackend.forward
+        if getattr(orig_forward, "_yaji_numpy_patched", False):
+            _cluster_patched = True
+            return
+
+        def _safe_forward(self, X, **params):
+            if hasattr(X, "detach"):
+                X = X.detach().cpu().numpy()
+            return orig_forward(self, X, **params)
+
+        _safe_forward._yaji_numpy_patched = True  # type: ignore[attr-defined]
+        ClusterBackend.forward = _safe_forward
+        _cluster_patched = True
+        log.info("patched FunASR ClusterBackend.forward for torch->numpy compatibility")
+    except Exception as e:
+        log.debug("FunASR ClusterBackend patch skipped: %s", e)
+
+
 def get_model(cfg: ASRConfig):
     global _model
     if _model is not None:
@@ -223,6 +261,7 @@ def get_model(cfg: ASRConfig):
             return _model
         os.environ["FUNASR_HUB"] = cfg.hub
         os.environ["MODELSCOPE_CACHE"] = cfg.cache_dir
+        _patch_funasr_cluster_backend()
         device = _pick_device()
         log.info("loading FunASR models from %s (hub=%s, device=%s)...", cfg.cache_dir, cfg.hub, device)
         from funasr import AutoModel
