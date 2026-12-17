@@ -519,7 +519,11 @@ def update_live_minutes(
         if not text:
             continue
         start_s = (s.get("start") or 0) / 1000.0
-        lines.append(f"[{fmt_clock(start_s)}] {text}")
+        spk_label = str(s.get("spk_label") or "").strip()
+        if spk_label:
+            lines.append(f"[{fmt_clock(start_s)}] {spk_label}: {text}")
+        else:
+            lines.append(f"[{fmt_clock(start_s)}] {text}")
     if not lines and not prev_minutes:
         return None
     new_lines_text = "\n".join(lines) if lines else "（本轮无新增字幕，请结合速记与已有内容微调）"

@@ -2,8 +2,9 @@ import asyncio
 import json
 import logging
 import re
+from collections import deque
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Callable, Optional
 
 import numpy as np
 
@@ -28,6 +29,204 @@ class StreamResult:
     duration_ms: int = 0
 
 
+class OnlineSpeakerTracker:
+    """Two-layer realtime speaker attribution for live subtitles:
+
+    Layer 1 (zero-latency channel dominance):
+      Uses real-time (sys_peak, mic_peak) energy hints sent from native macOS /
+      Windows dual-channel capturers to cleanly separate self ("我", spk=0) from
+      remote meeting participants ("对方" / "发言人 N", spk>=1).
+
+    Layer 2 (online CAM++ cosine clustering):
+      Extracts 192-dim L2-normalized speaker embeddings via local models/campp
+      on speech segments >= 0.7s to separate multiple remote or offline speakers
+      into spk=1, 2, 3... with short-utterance inheritance to prevent jitter.
+    """
+
+    def __init__(
+        self,
+        cfg: Optional[ASRConfig] = None,
+        *,
+        sim_threshold: float = 0.58,
+        min_embed_s: float = 0.7,
+        max_speakers: int = 12,
+        embedder: Optional[Callable[[np.ndarray], Optional[np.ndarray]]] = None,
+    ):
+        self.cfg = cfg
+        self.sim_threshold = sim_threshold
+        self.min_embed_samples = int(SAMPLE_RATE * min_embed_s)
+        self.max_speakers = max_speakers
+        self._custom_embedder = embedder
+
+        self._levels: deque[tuple[int, str, float, float]] = deque(maxlen=3000)
+        self._centroids: dict[int, tuple[np.ndarray, int]] = {}  # spk_id -> (unit_vec, weight)
+        self._next_spk_id = 1
+        self._last_mode = "unknown"
+        self._last_remote_spk = 1
+        self._last_any_spk = 1
+        self._spk_failed = False
+
+    def record_levels(self, t_ms: int, mode: str, sys_peak: float, mic_peak: float) -> None:
+        m = (mode or "unknown").lower()
+        if m in ("both", "system", "mic"):
+            self._last_mode = m
+        self._levels.append((int(t_ms), self._last_mode, float(sys_peak or 0.0), float(mic_peak or 0.0)))
+
+    def _detect_channel(self, start_ms: int, end_ms: int) -> tuple[str, str]:
+        """Return (mode, source) where source is 'me' | 'remote' | 'unknown'."""
+        if not self._levels:
+            return self._last_mode, "unknown"
+        lo = start_ms - 350
+        hi = end_ms + 350
+        window = [x for x in self._levels if lo <= x[0] <= hi]
+        if not window:
+            # Fallback to last ~1.5s of level frames when timestamps drift
+            latest_t = self._levels[-1][0]
+            window = [x for x in self._levels if x[0] >= latest_t - 1500]
+        if not window:
+            return self._last_mode, "unknown"
+
+        mode = window[-1][1]
+        sys_vals = [x[2] for x in window]
+        mic_vals = [x[3] for x in window]
+        # Top-half mean highlights active speech bursts over inter-word silence
+        sys_vals.sort(reverse=True)
+        mic_vals.sort(reverse=True)
+        k = max(1, len(sys_vals) // 2)
+        sys_lvl = sum(sys_vals[:k]) / k
+        mic_lvl = sum(mic_vals[:k]) / k
+
+        if mode == "both":
+            if mic_lvl >= 0.015 and mic_lvl > sys_lvl * 1.15:
+                return mode, "me"
+            if sys_lvl >= 0.010:
+                return mode, "remote"
+            if mic_lvl >= 0.010:
+                return mode, "me"
+            return mode, "unknown"
+        if mode == "system":
+            return mode, "remote"
+        if mode == "mic":
+            return mode, "mic"
+        return mode, "unknown"
+
+    @staticmethod
+    def _trim_silence(audio: np.ndarray) -> np.ndarray:
+        if len(audio) < 3200:
+            return audio
+        win = 800  # 50ms
+        n_frames = len(audio) // win
+        if n_frames <= 0:
+            return audio
+        reshaped = audio[: n_frames * win].reshape(n_frames, win)
+        rms = np.sqrt(np.mean(reshaped * reshaped, axis=1))
+        active = np.where(rms > 0.008)[0]
+        if len(active) == 0:
+            return audio
+        s = max(0, int(active[0]) * win - win)
+        e = min(len(audio), int(active[-1] + 1) * win + win)
+        trimmed = audio[s:e]
+        return trimmed if len(trimmed) >= 3200 else audio
+
+    def _extract_embedding(self, audio: np.ndarray) -> Optional[np.ndarray]:
+        if len(audio) < self.min_embed_samples:
+            return None
+        rms = float(np.sqrt(np.mean(audio * audio)))
+        if rms < 0.004:
+            return None
+        if self._custom_embedder is not None:
+            vec = self._custom_embedder(audio)
+        else:
+            if self._spk_failed or self.cfg is None:
+                return None
+            try:
+                model = asr.get_spk_model(self.cfg)
+                if model is None:
+                    return None
+                res = model.generate(input=audio)
+                if not res or not isinstance(res, list) or not isinstance(res[0], dict):
+                    return None
+                emb = res[0].get("spk_embedding")
+                if emb is None:
+                    return None
+                if hasattr(emb, "detach"):
+                    vec = emb.detach().cpu().numpy().reshape(-1).astype(np.float32)
+                else:
+                    vec = np.asarray(emb, dtype=np.float32).reshape(-1)
+            except Exception as e:
+                log.warning("online CAM++ embedding skipped: %s", e)
+                self._spk_failed = True
+                return None
+        if vec is None or vec.size == 0:
+            return None
+        norm = float(np.linalg.norm(vec))
+        if norm <= 1e-6 or not np.isfinite(norm):
+            return None
+        return (vec / norm).astype(np.float32)
+
+    def _cluster_speaker(self, audio: np.ndarray) -> int:
+        emb = self._extract_embedding(audio)
+        if emb is None:
+            return self._last_remote_spk
+
+        best_spk = None
+        best_sim = -1.0
+        for spk_id, (centroid, _w) in self._centroids.items():
+            sim = float(np.dot(emb, centroid))
+            if sim > best_sim:
+                best_sim = sim
+                best_spk = spk_id
+
+        if best_spk is not None and best_sim >= self.sim_threshold:
+            centroid, weight = self._centroids[best_spk]
+            w = min(weight, 20)
+            updated = centroid * w + emb
+            n = float(np.linalg.norm(updated))
+            if n > 1e-6:
+                self._centroids[best_spk] = ((updated / n).astype(np.float32), w + 1)
+            self._last_remote_spk = best_spk
+            return best_spk
+
+        if len(self._centroids) >= self.max_speakers and best_spk is not None:
+            self._last_remote_spk = best_spk
+            return best_spk
+
+        spk_id = self._next_spk_id
+        self._next_spk_id += 1
+        self._centroids[spk_id] = (emb, 1)
+        self._last_remote_spk = spk_id
+        return spk_id
+
+    def assign(self, pcm_segment: bytes, start_ms: int, end_ms: int) -> tuple[int, str]:
+        """Assign (spk_id, default_label) for a completed live sentence."""
+        mode, source = self._detect_channel(start_ms, end_ms)
+
+        if source == "me":
+            self._last_any_spk = 0
+            return 0, "我"
+
+        pcm_even = pcm_segment[: len(pcm_segment) & ~1]
+        if pcm_even:
+            audio = np.frombuffer(pcm_even, dtype=np.int16).astype(np.float32) / 32768.0
+            # Keep at most last 8 seconds to bound embedding latency
+            if len(audio) > SAMPLE_RATE * 8:
+                audio = audio[-SAMPLE_RATE * 8 :]
+            audio = self._trim_silence(audio)
+        else:
+            audio = np.zeros(0, dtype=np.float32)
+
+        if source == "unknown" and mode == "both" and len(audio) < self.min_embed_samples:
+            spk = self._last_any_spk
+            return spk, ("我" if spk == 0 else f"发言人 {spk}")
+
+        spk = self._cluster_speaker(audio)
+        self._last_any_spk = spk
+        if mode == "both" and len(self._centroids) == 0:
+            # No CAM++ available yet: clear 2-party fallback
+            return 1, "对方"
+        return spk, f"发言人 {spk}"
+
+
 class StreamEngine:
     """Abstract realtime streaming engine."""
 
@@ -36,6 +235,9 @@ class StreamEngine:
 
     async def feed(self, pcm: bytes) -> StreamResult:
         raise NotImplementedError
+
+    def record_audio_levels(self, mode: str, sys_peak: float, mic_peak: float) -> None:
+        pass
 
     async def finalize(self) -> StreamResult:
         raise NotImplementedError
@@ -80,9 +282,14 @@ class FunASRStreamEngine(StreamEngine):
         self._last_full_text = ""
         self._last_punc_len = 0
         self._sentence_start_ms = 0
+        self._last_sentence_audio_byte = 0
+        self._speaker_tracker = OnlineSpeakerTracker(cfg)
         self._closed = False
         self._busy_acquired = False
         self._hotword_str: Optional[str] = None
+
+    def record_audio_levels(self, mode: str, sys_peak: float, mic_peak: float) -> None:
+        self._speaker_tracker.record_levels(self.duration_ms(), mode, sys_peak, mic_peak)
 
     async def start(self, hotwords: Optional[list[str]], language: Optional[str]) -> None:
         asr.acquire_stream_busy()
@@ -202,17 +409,31 @@ class FunASRStreamEngine(StreamEngine):
         if not locked:
             return
         base_ms = self._sentence_start_ms
-        for s in locked:
-            if not s:
-                continue
+        cur_byte = len(self._audio)
+        prev_byte = min(self._last_sentence_audio_byte, cur_byte)
+        total_bytes = max(0, cur_byte - prev_byte)
+        valid_locked = [s for s in locked if s]
+        total_chars = max(1, sum(len(s) for s in valid_locked))
+        byte_cursor = prev_byte
+
+        for s in valid_locked:
             dur = max(len(s) * 220, 1000)  # rough ~220ms/char, at least 1s
+            seg_bytes = int(total_bytes * (len(s) / total_chars)) if total_bytes > 0 else 0
+            seg_end = min(cur_byte, byte_cursor + seg_bytes)
+            seg_pcm = bytes(self._audio[byte_cursor:seg_end]) if seg_end > byte_cursor else b""
+            seg_start_ms = byte_cursor // 2 * 1000 // SAMPLE_RATE
+            seg_end_ms = seg_end // 2 * 1000 // SAMPLE_RATE
+            spk_id, spk_label = self._speaker_tracker.assign(seg_pcm, seg_start_ms, seg_end_ms)
             self._sentences.append({
                 "text": s,
                 "start": base_ms,
                 "end": base_ms + dur,
-                "spk": 0,
+                "spk": spk_id,
+                "spk_label": spk_label,
             })
             base_ms += dur
+            byte_cursor = seg_end
+        self._last_sentence_audio_byte = cur_byte
         # Drop locked text from the accumulation buffer and reset punctuation watermark.
         last = locked[-1]
         idx = text.rfind(last)
@@ -263,10 +484,10 @@ class FunASRStreamEngine(StreamEngine):
             result = await asyncio.to_thread(self._decode, block, is_final=False)
             text = result.get("text", "") or ""
             self._add_text(text)
-            # Punctuation runs the ct-punc model synchronously — keep it off
+            # Punctuation & online speaker embedding run synchronously — keep off
             # the event loop so live sessions don't stall HTTP requests.
             await asyncio.to_thread(self._punctuate)
-            self._append_sentences()
+            await asyncio.to_thread(self._append_sentences)
             self._update_partial()
         return self.snapshot()
 
@@ -283,16 +504,26 @@ class FunASRStreamEngine(StreamEngine):
             text = result.get("text", "") or ""
             self._add_text(text)
         await asyncio.to_thread(self._punctuate)
-        self._append_sentences()
+        await asyncio.to_thread(self._append_sentences)
         if self._text_so_far:
             # Lock any remaining text as a final sentence so it is not lost.
             dur = max(len(self._text_so_far) * 220, 1000)
+            cur_byte = len(self._audio)
+            prev_byte = min(self._last_sentence_audio_byte, cur_byte)
+            seg_pcm = bytes(self._audio[prev_byte:cur_byte]) if cur_byte > prev_byte else b""
+            seg_start_ms = prev_byte // 2 * 1000 // SAMPLE_RATE
+            seg_end_ms = cur_byte // 2 * 1000 // SAMPLE_RATE
+            spk_id, spk_label = await asyncio.to_thread(
+                self._speaker_tracker.assign, seg_pcm, seg_start_ms, seg_end_ms
+            )
             self._sentences.append({
                 "text": self._text_so_far,
                 "start": self._sentence_start_ms,
                 "end": self._sentence_start_ms + dur,
-                "spk": 0,
+                "spk": spk_id,
+                "spk_label": spk_label,
             })
+            self._last_sentence_audio_byte = cur_byte
             self._text_so_far = ""
             self._last_punc_len = 0
         self._update_partial()

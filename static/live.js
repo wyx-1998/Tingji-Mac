@@ -31,7 +31,14 @@ const yajiBridge = window.yajiBridge || {
   },
 };
 const hasNativeAudio = !!yajiBridge.hasNativeAudio;
-let captureMode = hasNativeAudio ? "both" : "mic";
+const LIVE_MODE_STORAGE_KEY = "yaji.live.captureMode";
+const savedCaptureMode = (() => {
+  try {
+    const v = localStorage.getItem(LIVE_MODE_STORAGE_KEY);
+    return (v === "both" || v === "system" || v === "mic") ? v : null;
+  } catch { return null; }
+})();
+let captureMode = hasNativeAudio ? (savedCaptureMode || "both") : "mic";
 let usingNativeCapture = false;
 let latestLiveMinutes = null;
 let liveMinutesVersion = 0;
@@ -40,6 +47,9 @@ let hasSentAudio = false;
 let unreadLines = 0;
 let lastSavedTitle = "";
 let titleHintTimer = null;
+let liveSpeakerNames = {};
+let liveSpeakerDefaults = {};
+const LIVE_SPK_COLOR_COUNT = 7;
 
 const $ = (id) => document.getElementById(id);
 
@@ -55,17 +65,24 @@ function setModeButtonsDisabled(disabled) {
 
 if (hasNativeAudio && $("live-mode-bar")) {
   $("live-mode-bar").classList.remove("hidden");
+  const applyModeUi = (mode) => {
+    document.querySelectorAll(".live-mode-btn").forEach(b => {
+      const active = (b.dataset.mode || "both") === mode;
+      b.classList.toggle("active", active);
+      b.setAttribute("aria-checked", String(active));
+      if (active) {
+        const trig = $("live-mode-trigger");
+        if (trig) trig.textContent = (b.dataset.label || b.textContent.trim()) + " ▾";
+      }
+    });
+  };
+  applyModeUi(captureMode);
   document.querySelectorAll(".live-mode-btn").forEach(btn => {
     btn.addEventListener("click", () => {
       if (btn.disabled) return;
       captureMode = btn.dataset.mode || "both";
-      document.querySelectorAll(".live-mode-btn").forEach(b => {
-        const active = b === btn;
-        b.classList.toggle("active", active);
-        b.setAttribute("aria-checked", String(active));
-      });
-      const trig = $("live-mode-trigger");
-      if (trig) trig.textContent = (btn.dataset.label || btn.textContent.trim()) + " ▾";
+      try { localStorage.setItem(LIVE_MODE_STORAGE_KEY, captureMode); } catch {}
+      applyModeUi(captureMode);
       closeAllPopovers(false);
     });
   });
@@ -168,8 +185,18 @@ window.__onNativeAudioStarted = (mode, attemptId) => {
 window.__onNativeAudioChunk = (b64, sysPeak, micPeak, attemptId) => {
   if (!usingNativeCapture || stopping) return;
   if (attemptId !== undefined && attemptId !== null && Number(attemptId) !== sessionGen) return;
-  updateMeters(sysPeak || 0, micPeak || 0);
+  const sp = Number(sysPeak || 0);
+  const mp = Number(micPeak || 0);
+  updateMeters(sp, mp);
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  try {
+    ws.send(JSON.stringify({
+      action: "audio_levels",
+      mode: captureMode,
+      sys: Math.round(sp * 1000) / 1000,
+      mic: Math.round(mp * 1000) / 1000,
+    }));
+  } catch {}
   const bin = atob(b64);
   const bytes = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
@@ -359,8 +386,10 @@ if ($("live-copy-btn")) {
   $("live-copy-btn").addEventListener("click", async () => {
     const lines = [...document.querySelectorAll("#live-lines .live-line:not(.live-placeholder):not(.live-partial)")].map(li => {
       const ts = li.querySelector(".live-ts")?.textContent || "";
+      const spk = li.querySelector(".live-spk")?.textContent || "";
       const tx = li.querySelector(".live-text")?.textContent || "";
-      return ts ? `${ts} ${tx}` : tx;
+      const prefix = [ts, spk ? `${spk}:` : ""].filter(Boolean).join(" ");
+      return prefix ? `${prefix} ${tx}` : tx;
     }).filter(Boolean);
     const out = lines.join("\n");
     if (!out) return;
@@ -620,6 +649,47 @@ function updateTimer() {
   $("live-timer").textContent = formatTimer(Date.now() - startTime);
 }
 
+function resolveLiveSpeakerLabel(spkKey, fallback) {
+  if (!spkKey && spkKey !== "0") return "";
+  if (liveSpeakerNames[spkKey]) return liveSpeakerNames[spkKey];
+  if (fallback) return fallback;
+  if (liveSpeakerDefaults[spkKey]) return liveSpeakerDefaults[spkKey];
+  return spkKey === "0" ? "我" : `发言人 ${spkKey}`;
+}
+
+function refreshLiveSpeakerBadges() {
+  document.querySelectorAll("#live-lines .live-spk[data-spk]").forEach(btn => {
+    const k = btn.dataset.spk;
+    btn.textContent = resolveLiveSpeakerLabel(k, "");
+  });
+}
+
+async function renameLiveSpeaker(spkKey) {
+  const cur = resolveLiveSpeakerLabel(spkKey, "");
+  const val = await promptDialog(`为「${cur}」设置真实姓名（留空恢复默认）`, cur, {
+    title: "修改发言人名称",
+    okText: "保存",
+  });
+  if (val === null) return;
+  const trimmed = val.trim().slice(0, 30);
+  if (trimmed) liveSpeakerNames[spkKey] = trimmed;
+  else delete liveSpeakerNames[spkKey];
+  refreshLiveSpeakerBadges();
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    try {
+      ws.send(JSON.stringify({ action: "rename_speaker", spk: Number(spkKey), name: trimmed }));
+    } catch {}
+  } else if (meetingId) {
+    try {
+      await fetch(`/api/meetings/${meetingId}/speakers`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ names: liveSpeakerNames }),
+      });
+    } catch {}
+  }
+}
+
 function appendSentence(s) {
   const ul = $("live-lines");
   const stickBottom = isLinesNearBottom();
@@ -632,7 +702,24 @@ function appendSentence(s) {
   const tsStr = (typeof s.start === "number" && isFinite(s.start))
     ? formatTimer(s.start)
     : (startTime ? formatTimer(Date.now() - startTime) : "");
-  li.innerHTML = `${tsStr ? `<span class="live-ts">${tsStr}</span>` : ""}<span class="live-text">${escapeHtml(s.text)}</span>`;
+  const hasSpk = s.spk !== undefined && s.spk !== null && (s.spk_label || s.spk !== 0 || Object.keys(liveSpeakerDefaults).length > 0);
+  let spkHtml = "";
+  if (hasSpk) {
+    const spkNum = Math.max(0, Number(s.spk) || 0);
+    const spkKey = String(spkNum);
+    if (s.spk_label && !liveSpeakerNames[spkKey]) {
+      liveSpeakerDefaults[spkKey] = String(s.spk_label);
+    }
+    const label = resolveLiveSpeakerLabel(spkKey, s.spk_label || "");
+    const colorIdx = spkNum % LIVE_SPK_COLOR_COUNT;
+    const isSelf = spkNum === 0 && label === "我";
+    spkHtml = `<button type="button" class="live-spk${isSelf ? " is-self" : ""}" data-spk="${escapeHtml(spkKey)}" style="--spk-color: var(--spk-${colorIdx})" title="点击修改发言人名称">${escapeHtml(label)}</button>`;
+  }
+  li.innerHTML = `${tsStr ? `<span class="live-ts">${tsStr}</span>` : ""}${spkHtml}<span class="live-text">${escapeHtml(s.text)}</span>`;
+  const spkBtn = li.querySelector(".live-spk");
+  if (spkBtn) {
+    spkBtn.addEventListener("click", () => renameLiveSpeaker(spkBtn.dataset.spk));
+  }
   ul.appendChild(li);
   if (stickBottom) {
     scrollLinesToBottom(true);
@@ -705,6 +792,9 @@ function attachWsHandlers(sock) {
       } else {
         setLiveMinutesMeta(d.message || "", d.status === "updating");
       }
+    } else if (d.type === "speakers") {
+      liveSpeakerNames = Object.assign({}, d.names || {});
+      refreshLiveSpeakerBadges();
     } else if (d.type === "resumed") {
       disconnected = false;
       reconnectAttempts = 0;
@@ -713,6 +803,8 @@ function attachWsHandlers(sock) {
       const recAct = $("live-rec-active");
       if (recAct) recAct.classList.remove("disconnected");
       setStatus("已重连，继续实时记录…");
+      liveSpeakerNames = Object.assign({}, d.speaker_names || {});
+      liveSpeakerDefaults = {};
       const ul = $("live-lines");
       ul.innerHTML = "";
       liveSentenceCount = 0;
@@ -818,6 +910,8 @@ function resetSessionForNewStart(isFreshAfterPrev) {
   liveSentenceCount = 0;
   hasSentAudio = false;
   unreadLines = 0;
+  liveSpeakerNames = {};
+  liveSpeakerDefaults = {};
   updateJumpBottomBtn();
   startTime = 0;
   $("live-timer").textContent = "00:00";
@@ -1073,3 +1167,28 @@ window.addEventListener("beforeunload", () => {
 $("live-start").addEventListener("click", start);
 $("live-stop").addEventListener("click", () => stop());
 updateLiveActionButtons();
+
+// Issue #1: 桌面小组件/托盘点击「开始实时记录」进入 /live?autostart=1 时自动直接开录
+window.__yajiIsLiveRecording = () => isRecordingActive();
+window.__yajiTriggerAutoStart = () => {
+  if (isRecordingActive() || ($("live-start") && $("live-start").disabled)) {
+    return "already_recording";
+  }
+  start();
+  return "started";
+};
+
+(function maybeAutoStartFromWidget() {
+  const params = new URLSearchParams(location.search);
+  if (params.get("autostart") !== "1") return;
+  try {
+    params.delete("autostart");
+    const qs = params.toString();
+    history.replaceState(null, "", location.pathname + (qs ? "?" + qs : "") + location.hash);
+  } catch {}
+  setTimeout(() => {
+    if (!isRecordingActive() && $("live-start") && !$("live-start").disabled) {
+      start();
+    }
+  }, 60);
+})();

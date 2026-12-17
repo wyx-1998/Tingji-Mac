@@ -14,6 +14,7 @@ log = logging.getLogger(__name__)
 _model = None
 _stream_model = None
 _punc_model = None
+_spk_model = None
 _lock = Lock()
 _last_used = 0.0  # epoch seconds of last ASR activity (start or finish)
 _stream_last_used = 0.0
@@ -175,18 +176,19 @@ def unload_model() -> bool:
     Refuses while a transcription is in flight (_busy). Best-effort GC +
     torch cache clear afterwards so RSS actually drops.
     """
-    global _model, _stream_model, _punc_model
-    if _model is None and _stream_model is None and _punc_model is None:
+    global _model, _stream_model, _punc_model, _spk_model
+    if _model is None and _stream_model is None and _punc_model is None and _spk_model is None:
         return False
     if _busy or is_stream_busy():
         log.info("unload skipped: transcription/stream in flight")
         return False
     with _lock:
-        if _model is None and _stream_model is None and _punc_model is None:
+        if _model is None and _stream_model is None and _punc_model is None and _spk_model is None:
             return False
         _model = None
         _stream_model = None
         _punc_model = None
+        _spk_model = None
     gc.collect()
     gc.collect()
     _release_os_memory()
@@ -284,6 +286,35 @@ def get_punc_model(cfg: ASRConfig):
         )
         log.info("FunASR punctuation model loaded")
     return _punc_model
+
+
+def get_spk_model(cfg: ASRConfig):
+    """Lazy-load standalone CAM++ speaker embedding model for online diarization.
+
+    Runs on CPU (~40ms per 2s sentence, RTF ~0.02) so it never contends with
+    streaming ASR on MPS/CUDA and avoids MPS op edge cases.
+    """
+    global _spk_model
+    if _spk_model is not None:
+        return _spk_model
+    with _lock:
+        if _spk_model is not None:
+            return _spk_model
+        os.environ["FUNASR_HUB"] = cfg.hub
+        os.environ["MODELSCOPE_CACHE"] = cfg.cache_dir
+        local_campp = Path(cfg.cache_dir) / _LOCAL_DIR_NAMES["cam++"]
+        if not local_campp.exists():
+            # Avoid triggering a surprise multi-hundred-MB network download mid-live-call
+            return None
+        log.info("loading standalone CAM++ speaker model from %s (cpu)...", local_campp)
+        from funasr import AutoModel
+        _spk_model = AutoModel(
+            model=str(local_campp),
+            disable_update=True,
+            device="cpu",
+        )
+        log.info("CAM++ speaker model loaded")
+    return _spk_model
 
 
 def _load_hotword_str() -> str | None:

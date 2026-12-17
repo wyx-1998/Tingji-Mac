@@ -1143,6 +1143,32 @@ async def rename_meeting(meeting_id: str, payload: dict):
     return {"ok": True, "title": title}
 
 
+@app.get("/api/tags")
+async def get_tag_library():
+    return {
+        "tags": storage.load_tag_library(),
+        "counts": storage.tag_usage_counts(),
+    }
+
+
+@app.post("/api/tags")
+async def create_library_tag(payload: dict):
+    tag = str((payload or {}).get("tag") or "").strip()[:20]
+    if not tag:
+        raise HTTPException(400, "标签不能为空")
+    tags = storage.add_tags_to_library([tag])
+    return {"ok": True, "tag": tag, "tags": tags, "counts": storage.tag_usage_counts()}
+
+
+@app.delete("/api/tags")
+async def delete_library_tag(name: str = ""):
+    tag = str(name or "").strip()[:20]
+    if not tag:
+        raise HTTPException(400, "标签不能为空")
+    tags = storage.remove_tag_from_library(tag)
+    return {"ok": True, "removed": tag, "tags": tags, "counts": storage.tag_usage_counts()}
+
+
 @app.put("/api/meetings/{meeting_id}/tags")
 async def set_tags(meeting_id: str, payload: dict):
     if storage.get_meeting(meeting_id) is None:
@@ -1152,10 +1178,12 @@ async def set_tags(meeting_id: str, payload: dict):
         raise HTTPException(400, "tags 格式错误")
     tags = []
     for t in raw:
-        t = str(t).strip()
+        t = str(t).strip()[:20]
         if t and t not in tags:
             tags.append(t)
     storage.update_meta(meeting_id, tags=tags)
+    if tags:
+        storage.add_tags_to_library(tags)
     return {"ok": True, "tags": tags}
 
 
@@ -1752,6 +1780,7 @@ async def realtime_ws(ws: WebSocket, meeting_id: str):
                 "type": "resumed",
                 "sentences": snap.sentences,
                 "duration_ms": snap.duration_ms,
+                "speaker_names": dict(sess.get("speaker_names") or {}),
                 "live_minutes": sess.get("live_minutes"),
                 "minutes_version": sess.get("minutes_version", 0),
                 "minutes_updated_at": sess.get("minutes_updated_at", ""),
@@ -1803,6 +1832,7 @@ async def realtime_ws(ws: WebSocket, meeting_id: str):
                 "minutes_notes_sig": (),
                 "minutes_version": 0,
                 "minutes_updated_at": "",
+                "speaker_names": dict((fresh_data.get("meta") or {}).get("speaker_names") or {}),
             }
             _live_sessions[meeting_id] = sess
             need_start_engine = True
@@ -1868,7 +1898,14 @@ async def realtime_ws(ws: WebSocket, meeting_id: str):
         sess["minutes_in_flight"] = True
         sess["minutes_last_attempt_at"] = now_t
         prev_snap = sess.get("live_minutes")
-        sents_copy = [dict(s) for s in new_sents]
+        spk_names_snap = dict(sess.get("speaker_names") or {})
+        sents_copy = []
+        for s in new_sents:
+            item = dict(s)
+            spk_key = str(item.get("spk", ""))
+            if spk_key in spk_names_snap and spk_names_snap[spk_key]:
+                item["spk_label"] = spk_names_snap[spk_key]
+            sents_copy.append(item)
         end_idx = total
         notes_copy = list(notes)
         notes_sig_snap = notes_sig
@@ -1960,13 +1997,38 @@ async def realtime_ws(ws: WebSocket, meeting_id: str):
                 if cmd.get("action") == "refresh_minutes":
                     snap_now = engine.snapshot()
                     _schedule_live_minutes(snap_now.sentences, force=True)
+                elif cmd.get("action") == "audio_levels":
+                    rec_fn = getattr(engine, "record_audio_levels", None)
+                    if callable(rec_fn):
+                        rec_fn(
+                            str(cmd.get("mode") or "unknown"),
+                            float(cmd.get("sys") or 0.0),
+                            float(cmd.get("mic") or 0.0),
+                        )
+                elif cmd.get("action") == "rename_speaker":
+                    spk_key = str(cmd.get("spk") if cmd.get("spk") is not None else "").strip()
+                    new_name = str(cmd.get("name") or "").strip()[:30]
+                    if spk_key:
+                        names = dict(sess.get("speaker_names") or {})
+                        if new_name:
+                            names[spk_key] = new_name
+                        else:
+                            names.pop(spk_key, None)
+                        sess["speaker_names"] = names
+                        storage.update_meta(meeting_id, speaker_names=names)
+                        await _send({"type": "speakers", "names": names})
                 continue
             result = await engine.feed(chunk)
             sess["last_feed_at"] = time.time()
             asr.mark_stream_used()
             # P1-06: 先发确定句再发尾部 partial，避免新句清空同帧最新未确认尾字
+            spk_names = sess.get("speaker_names") or {}
             for s in result.sentences[seen:]:
-                await _send({"type": "sentence", **s})
+                out_s = dict(s)
+                spk_key = str(out_s.get("spk", ""))
+                if spk_key in spk_names and spk_names[spk_key]:
+                    out_s["spk_label"] = spk_names[spk_key]
+                await _send({"type": "sentence", **out_s})
             if result.partial:
                 await _send({"type": "partial", "text": result.partial,
                              "start_ms": result.partial_start_ms})
