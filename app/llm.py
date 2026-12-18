@@ -236,18 +236,19 @@ def _is_timeout(exc: Exception) -> bool:
 def _chat_retry(prompt: str, cfg: LLMConfig, json_mode: bool = False,
                 *, chunk_timeout: float | None = None) -> str:
     # 仅逐字稿分段共用一次等待预算。超时后不重发，其他瞬时错误只用剩余时间重试。
-    deadline = time.monotonic() + chunk_timeout if chunk_timeout is not None else None
+    started = time.monotonic()
     attempts = cfg.max_retries + 1
     for i in range(attempts):
         try:
-            if deadline is not None:
-                remaining = deadline - time.monotonic()
+            if chunk_timeout is not None:
+                # 先算耗时，避免将限额加到时钟读数上再相减，产生超过限额的舍入误差。
+                remaining = chunk_timeout - (time.monotonic() - started)
                 if remaining <= 0:
                     raise TimeoutError("逐字稿分段整理超时")
                 return _chat(prompt, cfg, json_mode=json_mode, timeout=remaining)
             return _chat(prompt, cfg, json_mode=json_mode)
         except Exception as e:
-            if deadline is not None and _is_timeout(e):
+            if chunk_timeout is not None and _is_timeout(e):
                 raise
             log.warning("llm chat failed (attempt %d/%d): %s", i + 1, attempts, e)
             if i == attempts - 1:

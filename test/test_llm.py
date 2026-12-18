@@ -126,11 +126,28 @@ def test_polish_ollama_gateway_timeout_not_retried(cfg_ollama, status):
         assert "完整原文" in md and "[整理失败]" in md
 
 
+@pytest.mark.parametrize("start, budget", [(76.013, 180.0), (1_000_000.0, 0.1)])
+def test_polish_unchanged_clock_preserves_exact_timeout(cfg_api, start, budget):
+    # 两次读时钟的值相同，超时值应原样传给模型，覆盖向上和向下舍入的情况。
+    with mock.patch("app.llm.time.monotonic", return_value=start), \
+            mock.patch("app.llm._chat", return_value="有效内容") as chat:
+        llm._chat_retry("prompt", cfg_api, chunk_timeout=budget)
+        assert chat.call_args.kwargs["timeout"] == budget
+
+
 def test_polish_non_timeout_retries_share_one_budget(cfg_api):
     with mock.patch("app.llm.time.monotonic", side_effect=[0, 0, 120]), \
             mock.patch("app.llm._chat", side_effect=[llm.EmptyLLMResponse(), "有效内容"]) as chat:
         assert llm._chat_retry("prompt", cfg_api, chunk_timeout=180) == "有效内容"
         assert [c.kwargs["timeout"] for c in chat.call_args_list] == [180, 60]
+
+
+def test_polish_exhausted_budget_skips_retry(cfg_api):
+    with mock.patch("app.llm.time.monotonic", side_effect=[10.5, 10.5, 190.5]), \
+            mock.patch("app.llm._chat", side_effect=llm.EmptyLLMResponse()) as chat:
+        with pytest.raises(TimeoutError):
+            llm._chat_retry("prompt", cfg_api, chunk_timeout=180)
+        assert chat.call_count == 1
 
 
 def test_summary_timeout_still_retries(cfg_api):
