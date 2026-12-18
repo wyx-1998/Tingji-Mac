@@ -249,6 +249,12 @@ class StreamEngine:
         """Return all PCM received so far (int16 mono)."""
         raise NotImplementedError
 
+    def pcm_since(self, offset: int) -> bytes:
+        """只复制上次暂存之后的音频，避免每几秒复制长会全部数据。"""
+        if hasattr(self, "_audio"):
+            return bytes(memoryview(self._audio)[offset:])
+        return self.pcm_bytes()[offset:]
+
     def pad_silence(self, samples: int) -> None:
         """Append zero PCM to the recording buffer without decoding it.
         Used to fill a reconnect gap so offline timestamps stay aligned
@@ -281,7 +287,6 @@ class FunASRStreamEngine(StreamEngine):
         self._text_so_far = ""
         self._last_full_text = ""
         self._last_punc_len = 0
-        self._sentence_start_ms = 0
         self._last_sentence_audio_byte = 0
         self._speaker_tracker = OnlineSpeakerTracker(cfg)
         self._closed = False
@@ -408,7 +413,6 @@ class FunASRStreamEngine(StreamEngine):
             locked = split
         if not locked:
             return
-        base_ms = self._sentence_start_ms
         cur_byte = len(self._audio)
         prev_byte = min(self._last_sentence_audio_byte, cur_byte)
         total_bytes = max(0, cur_byte - prev_byte)
@@ -416,22 +420,22 @@ class FunASRStreamEngine(StreamEngine):
         total_chars = max(1, sum(len(s) for s in valid_locked))
         byte_cursor = prev_byte
 
+        # 句子起止使用实际收到的采样位置。同批确认多句时再按字数分配，不累计估算时长。
+        chars = 0
         for s in valid_locked:
-            dur = max(len(s) * 220, 1000)  # rough ~220ms/char, at least 1s
-            seg_bytes = int(total_bytes * (len(s) / total_chars)) if total_bytes > 0 else 0
-            seg_end = min(cur_byte, byte_cursor + seg_bytes)
+            chars += len(s)
+            seg_end = prev_byte + (total_bytes // 2 * chars // total_chars) * 2
             seg_pcm = bytes(self._audio[byte_cursor:seg_end]) if seg_end > byte_cursor else b""
             seg_start_ms = byte_cursor // 2 * 1000 // SAMPLE_RATE
             seg_end_ms = seg_end // 2 * 1000 // SAMPLE_RATE
             spk_id, spk_label = self._speaker_tracker.assign(seg_pcm, seg_start_ms, seg_end_ms)
             self._sentences.append({
                 "text": s,
-                "start": base_ms,
-                "end": base_ms + dur,
+                "start": seg_start_ms,
+                "end": seg_end_ms,
                 "spk": spk_id,
                 "spk_label": spk_label,
             })
-            base_ms += dur
             byte_cursor = seg_end
         self._last_sentence_audio_byte = cur_byte
         # Drop locked text from the accumulation buffer and reset punctuation watermark.
@@ -442,7 +446,6 @@ class FunASRStreamEngine(StreamEngine):
         else:
             self._text_so_far = ""
         self._last_punc_len = len(self._text_so_far)
-        self._sentence_start_ms = base_ms
 
     def _punctuate(self) -> None:
         """Add punctuation to accumulated text with ct-punc for readable captions."""
@@ -507,7 +510,6 @@ class FunASRStreamEngine(StreamEngine):
         await asyncio.to_thread(self._append_sentences)
         if self._text_so_far:
             # Lock any remaining text as a final sentence so it is not lost.
-            dur = max(len(self._text_so_far) * 220, 1000)
             cur_byte = len(self._audio)
             prev_byte = min(self._last_sentence_audio_byte, cur_byte)
             seg_pcm = bytes(self._audio[prev_byte:cur_byte]) if cur_byte > prev_byte else b""
@@ -518,8 +520,8 @@ class FunASRStreamEngine(StreamEngine):
             )
             self._sentences.append({
                 "text": self._text_so_far,
-                "start": self._sentence_start_ms,
-                "end": self._sentence_start_ms + dur,
+                "start": seg_start_ms,
+                "end": seg_end_ms,
                 "spk": spk_id,
                 "spk_label": spk_label,
             })
@@ -543,6 +545,7 @@ class FunASRStreamEngine(StreamEngine):
     def pad_silence(self, samples: int) -> None:
         if samples > 0:
             self._audio.extend(b"\x00\x00" * samples)
+            self._last_sentence_audio_byte = len(self._audio)
 
     async def close(self) -> None:
         if self._closed:

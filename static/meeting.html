@@ -4,19 +4,13 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title id="m-page-title">会议 · 伢记</title>
-  <link rel="stylesheet" href="/static/style.css?v=34">
-  <link rel="stylesheet" href="/static/meeting.css?v=35">
+  <link rel="stylesheet" href="/static/style.css?v=90">
+  <link rel="stylesheet" href="/static/meeting.css?v=90">
 </head>
 <body>
   <header class="top-chrome">
     <div class="chrome-left">
       <span class="chrome-vsep" aria-hidden="true"></span>
-      <a id="meeting-back-link" href="/" class="chrome-icon-btn" title="返回会议列表" aria-label="返回会议列表">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <polyline points="15 18 9 12 15 6"/>
-        </svg>
-      </a>
-      <span class="chrome-crumb">会议详情</span>
     </div>
     <div class="chrome-right">
       <div id="access-info-slot" class="header-access hidden"></div>
@@ -55,6 +49,9 @@
   <main class="meeting-main">
     <div class="meeting-meta">
       <div class="meeting-doc-title-row">
+        <a id="meeting-back-link" href="/" class="chrome-icon-btn doc-back" title="返回会议列表" aria-label="返回会议列表">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m14 5-7 7 7 7"/></svg>
+        </a>
         <h1 class="meeting-doc-h1">
           <button id="m-title" class="editable-title" type="button" aria-haspopup="dialog" disabled>加载中…</button>
         </h1>
@@ -89,6 +86,7 @@
         </div>
       </div>
 
+      <div id="recording-warning" class="polish-warning hidden" role="status"></div>
       <div id="polish-warning" class="polish-warning hidden" role="alert">
         <span id="polish-warning-text"></span>
         <button id="polish-warning-close" type="button" class="polish-warning-close" aria-label="关闭告警" title="关闭告警">×</button>
@@ -98,9 +96,9 @@
     <div class="meeting-sticky">
       <div class="tabs" role="tablist">
         <button class="tab-btn active" data-tab="summary" role="tab" aria-selected="true" aria-controls="tab-summary">AI 纪要</button>
+        <button class="tab-btn" data-tab="segments" role="tab" aria-selected="false" aria-controls="tab-segments">实时纪要</button>
         <button class="tab-btn" data-tab="processed" role="tab" aria-selected="false" aria-controls="tab-processed">整理版</button>
         <button class="tab-btn" data-tab="raw" role="tab" aria-selected="false" aria-controls="tab-raw">原文逐字稿</button>
-        <button class="tab-btn" data-tab="compare" role="tab" aria-selected="false" aria-controls="tab-compare">对照</button>
       </div>
       <div class="search-bar">
         <span class="search-icon" aria-hidden="true">
@@ -138,8 +136,12 @@
         <div id="summary-md" class="rendered-md"></div>
       </div>
 
+      <div id="tab-segments" class="panel" role="tabpanel">
+        <div id="segment-list"></div>
+      </div>
+
       <div id="tab-processed" class="panel" role="tabpanel">
-        <div id="proc-tools" class="md-tools hidden"><button id="proc-edit-btn" class="mini" type="button">编辑整理版</button></div>
+        <div id="proc-tools" class="md-tools hidden"><button id="compare-open" type="button" class="mini">对照原文</button><button id="proc-edit-btn" class="mini" type="button">编辑整理版</button></div>
         <div id="processed-md" class="rendered-md"></div>
       </div>
 
@@ -152,6 +154,7 @@
       </div>
 
       <div id="tab-compare" class="panel" role="tabpanel">
+        <button id="compare-close" type="button" class="mini">返回整理版</button>
         <div class="compare-grid">
           <div class="compare-col" id="compare-raw">
             <h3>原文 <span class="col-sub">（按说话人轮次）</span></h3>
@@ -226,6 +229,7 @@
       <h3 id="note-modal-title">写笔记</h3>
       <p class="hint" id="note-modal-anchor"></p>
       <textarea id="note-text" rows="5" maxlength="2000" style="width:100%;box-sizing:border-box" aria-label="笔记内容"></textarea>
+      <label class="important-label"><input type="checkbox" id="note-important"> 标记重点，下次生成 AI 纪要时参考</label>
       <div id="note-hint" class="settings-result"></div>
       <div class="modal-actions">
         <button id="note-delete" type="button" class="danger hidden">删除笔记</button>
@@ -283,7 +287,7 @@
 
   <script src="/static/access.js?v=1"></script>
   <script src="/static/marked.min.js?v=1"></script>
-  <script src="/static/common.js?v=11"></script>
-  <script src="/static/meeting.js?v=46"></script>
+  <script src="/static/common.js?v=90"></script>
+  <script src="/static/meeting.js?v=90"></script>
 </body>
 </html>

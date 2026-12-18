@@ -618,12 +618,7 @@ def test_p0_10_refine_live_empty_result_preserves_streaming_fallback(data_dir, m
 
 
 def test_p0_07_empty_live_minutes_returns_none(monkeypatch):
-    """P0-07: LLM 返回空 {} 时 update_live_minutes 返回 None，避免空草稿推进游标。"""
-    monkeypatch.setattr(tasks.llm, "_chat_retry", lambda *a, **kw: "{}")
-    res = tasks.llm.update_live_minutes(
-        None,
-        [{"text": "今天评审方案", "start": 0}],
-        [],
-        SimpleNamespace(mode="api", model="m"),
-    )
+    """空响应不能标记为已完成的小结。"""
+    monkeypatch.setattr(tasks.llm, "_chat", lambda *a, **kw: "{}")
+    res = tasks.llm.summarize_segment("今天评审方案", SimpleNamespace(mode="api", model="m"))
     assert res is None

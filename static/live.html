@@ -4,21 +4,14 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>实时记录 · 伢记</title>
-  <link rel="stylesheet" href="/static/style.css?v=35">
+  <link rel="stylesheet" href="/static/style.css?v=90">
 </head>
 <body class="live-page">
   <header class="top-chrome">
     <div class="chrome-left">
       <span class="chrome-vsep" aria-hidden="true"></span>
-      <a id="live-back-link" href="/" class="chrome-icon-btn" title="会议列表" aria-label="会议列表">
-        <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="15" y2="12"/><line x1="4" y1="17" x2="18" y2="17"/></svg>
-      </a>
-      <span class="chrome-crumb">实时记录</span>
     </div>
     <div class="chrome-right">
-      <button id="live-refresh-minutes-btn" class="chrome-icon-btn" type="button" disabled title="立即刷新实时纪要" aria-label="刷新实时纪要">
-        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
-      </button>
       <button class="chrome-icon-btn native-only" data-win-action="toggleMode" type="button" title="展开宽屏双栏" aria-label="切换宽窄模式">
         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
       </button>
@@ -39,6 +32,9 @@
   <main class="live-shell">
     <section class="live-doc-header">
       <div class="live-title-row">
+        <a id="live-back-link" href="/" class="chrome-icon-btn doc-back" title="返回会议列表" aria-label="返回会议列表">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m14 5-7 7 7 7"/></svg>
+        </a>
         <input id="live-title" class="live-title-input" type="text" maxlength="120" placeholder="输入会议标题（留空按时间命名）" aria-label="会议标题">
         <span id="live-title-save-hint" class="live-title-save-hint hidden" role="status" aria-live="polite"></span>
         <div class="live-header-actions">
@@ -75,6 +71,7 @@
         <span id="live-perm-text"></span>
         <button id="live-perm-btn" class="mini primary" type="button">打开系统设置</button>
       </div>
+      <div id="checkpoint-warning" role="alert" class="live-error-banner hidden">录音暂存失败，正在重试。请检查磁盘空间，保持窗口打开。</div>
       <div id="live-error-banner" class="live-error-banner hidden" role="alert">
         <span id="live-error-text"></span>
         <button id="live-error-close" type="button" aria-label="关闭错误提示" title="关闭">×</button>
@@ -87,19 +84,28 @@
         <section id="live-pane-minutes" class="live-pane live-pane-minutes">
           <div class="live-col-label">
             <span class="live-col-title">实时纪要</span>
-            <span id="live-minutes-badge" class="live-col-meta">自动滚动提炼</span>
+            <span id="live-minutes-badge" class="live-col-meta" role="status">等待开录</span>
+            <select id="segment-interval" aria-label="实时小结间隔">
+              <option value="1">每 1 分钟</option>
+              <option selected value="3">每 3 分钟</option>
+              <option value="5">每 5 分钟</option>
+              <option value="0">手动小结</option>
+            </select>
+            <button class="mini" type="button" id="live-refresh-minutes-btn" disabled>立即小结</button>
           </div>
           <div id="live-minutes-scroll" class="live-pane-scroll live-minutes-scroll">
+            <div id="recording-range" class="hidden"></div>
             <div id="live-minutes-body">
               <div class="live-placeholder compact">
-                开录约 20 秒起自动滚动提炼核心进展、结论与待办
+                按时间段记录讨论过程，结束后统一生成 AI 纪要。
               </div>
             </div>
           </div>
           <div class="live-notes-inline">
             <div id="live-notes-list" class="live-notes-list hidden"></div>
             <div class="live-note-bar">
-              <input id="live-note-input" type="text" maxlength="2000" placeholder="会中速记重点（回车融入下轮纪要）…" aria-label="会中速记">
+              <button id="note-important" class="note-star" aria-pressed="false" type="button" aria-label="标为重点，供会后 AI 纪要参考" title="标为重点，供会后 AI 纪要参考">☆</button>
+              <input id="live-note-input" type="text" maxlength="2000" placeholder="个人速记，点星标记重点…" aria-label="会中速记">
               <button id="live-note-add" class="live-note-kbd" type="button" title="添加速记">↵</button>
             </div>
           </div>
@@ -134,7 +140,7 @@
   </div>
 
   <script src="/static/access.js?v=1"></script>
-  <script src="/static/common.js?v=11"></script>
-  <script src="/static/live.js?v=26"></script>
+  <script src="/static/common.js?v=90"></script>
+  <script src="/static/live.js?v=90"></script>
 </body>
 </html>

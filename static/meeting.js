@@ -56,6 +56,7 @@ function parseClockSec(str) {
   return h * 3600 + parseInt(m[2], 10) * 60 + parseInt(m[3], 10);
 }
 let meetingLoaded = false;
+let missingTranscript = false;
 let audioAvailable = false;
 let pendingReloadAfterEdit = false;
 let copyFeedbackTimer = null;
@@ -104,7 +105,7 @@ function syncLayoutMode() {
   if (!bodyEl) return;
   const activeTabBtn = document.querySelector('.tab-btn.active');
   const activeTab = activeTabBtn ? activeTabBtn.dataset.tab : 'summary';
-  bodyEl.classList.toggle('compare-full', activeTab === 'compare');
+  bodyEl.classList.toggle('compare-full', document.getElementById('tab-compare').classList.contains('active'));
   // 从窄屏切到宽屏时，若当前停在 raw tab，自动切回 summary 作为左栏
   if (wide && activeTab === 'raw') {
     const sumBtn = document.querySelector('.tab-btn[data-tab="summary"]');
@@ -263,13 +264,20 @@ function buildCopyMinutesText(includeNotes = false) {
   return lines.join('\n').trim();
 }
 
+let detailSegments = [];
+function viewingSegments() {
+  return document.getElementById('tab-segments').classList.contains('active');
+}
+
 function updateCopyMinutesButtons() {
   const ready = meetingLoaded && hasSummaryContent();
   const btn = document.getElementById('copy-minutes-btn');
   const withNotesBtn = document.getElementById('copy-minutes-with-notes-btn');
   if (btn) {
-    btn.disabled = !ready;
-    btn.title = ready ? '一键复制结构化纪要（不含个人笔记）' : '尚未生成 AI 纪要';
+    const segments = viewingSegments();
+    btn.disabled = segments ? !detailSegments.some(row => row.status === 'ready') : !ready;
+    if (!copyFeedbackTimer) btn.textContent = segments ? '复制小结' : '复制纪要';
+    btn.title = segments ? '按时间顺序复制已生成的小结' : ready ? '一键复制结构化纪要（不含个人笔记）' : '尚未生成 AI 纪要';
   }
   if (withNotesBtn) {
     withNotesBtn.disabled = !ready;
@@ -282,7 +290,10 @@ function updateCopyMinutesButtons() {
 const copyMinutesBtn = document.getElementById('copy-minutes-btn');
 if (copyMinutesBtn) {
   copyMinutesBtn.addEventListener('click', async () => {
-    const text = buildCopyMinutesText(false);
+    const segments = viewingSegments();
+    const text = segments ? detailSegments.filter(row => row.status === 'ready').map(row =>
+      segmentRange(row) + '  ' + row.topic + '\n' + row.points.map(p => '- ' + p).join('\n')
+    ).join('\n\n') : buildCopyMinutesText(false);
     if (!text) return;
     const ok = await copyTextReliable(text);
     if (!ok) {
@@ -292,9 +303,9 @@ if (copyMinutesBtn) {
     if (copyFeedbackTimer) clearTimeout(copyFeedbackTimer);
     copyMinutesBtn.textContent = '✓ 已复制';
     copyMinutesBtn.classList.add('copied');
-    showToast('已复制纪要（不含个人笔记）', 'ok');
+    showToast(segments ? '已复制分段小结' : '已复制纪要（不含个人笔记）', 'ok');
     copyFeedbackTimer = setTimeout(() => {
-      copyMinutesBtn.textContent = '复制纪要';
+      copyMinutesBtn.textContent = viewingSegments() ? '复制小结' : '复制纪要';
       copyMinutesBtn.classList.remove('copied');
       copyFeedbackTimer = null;
     }, 1800);
@@ -371,6 +382,17 @@ if (timelinesToggleBtn) {
 }
 
 // D07: Tab 切换同步 aria-selected + 左右方向键支持
+document.getElementById('compare-open').addEventListener('click', () => {
+  document.getElementById('tab-processed').classList.remove('active');
+  document.getElementById('tab-compare').classList.add('active');
+  syncLayoutMode();
+  document.getElementById('compare-close').focus();
+});
+document.getElementById('compare-close').addEventListener('click', () => {
+  document.querySelector('[data-tab="processed"]').click();
+  document.getElementById('compare-open').focus();
+});
+
 const tabBtns = Array.from(document.querySelectorAll('.tab-btn'));
 tabBtns.forEach(btn => {
   btn.addEventListener('click', async () => {
@@ -383,6 +405,9 @@ tabBtns.forEach(btn => {
     });
     document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
     document.getElementById(`tab-${btn.dataset.tab}`).classList.add('active');
+    if (btn.dataset.tab === 'segments') loadSegments();
+    else clearTimeout(segmentPoll);
+    updateCopyMinutesButtons();
     syncLayoutMode();
     document.querySelectorAll('#transcript .transcript-line.active').forEach(el => el.classList.remove('active'));
     activeLine = null;
@@ -848,18 +873,28 @@ function renderAll() {
   renderTopicTimeline();
   renderRaw(document.getElementById('transcript'), allSentences, true);
   const procEl = document.getElementById('processed-md');
-  if (!currentProcessed && currentStatus === 'asr_done') {
+  if (missingTranscript) {
+    procEl.textContent = '录音已保存，暂无可整理的逐字稿。';
+  } else if (!currentProcessed && currentStatus === 'asr_done') {
     procEl.innerHTML = `<div class="empty-cta"><p class="empty-state">原文已识别完成，如果检查没有问题，就可以开始整理会议纪要了</p><button class="primary start-polish-btn">开始整理</button></div>`;
     procEl.querySelector('.start-polish-btn').addEventListener('click', openPolishSetup);
   } else {
     procEl.innerHTML = renderProcessedSegments(currentProcessed, allSentences);
   }
   const sumEl = document.getElementById('summary-md');
-  if (!currentSummaryJson && !currentSummary && currentStatus === 'asr_done') {
+  if (missingTranscript && !hasSummaryContent()) {
+    sumEl.textContent = '暂时没有可用的字幕，请在右上角更多操作中重试二次识别。';
+  } else if (!currentSummaryJson && !currentSummary && currentStatus === 'asr_done') {
     sumEl.innerHTML = `<div class="empty-cta"><p class="empty-state">语音转写已完成，点击一键生成结构化 AI 会议纪要、决议与待办</p><button class="primary start-polish-btn">一键生成 AI 纪要</button></div>`;
     sumEl.querySelector('.start-polish-btn').addEventListener('click', openPolishSetup);
   } else {
-    sumEl.innerHTML = currentSummaryJson ? renderSummaryJson(currentSummaryJson) : renderMd(currentSummary);
+    if (!hasSummaryContent() && isProcessingStatus(currentStatus)) {
+      sumEl.innerHTML = '<p class="empty-state">' + (currentStatus === 'live_recording'
+        ? '结束录制后生成 AI 纪要。讨论过程请查看「实时纪要」。'
+        : '正在处理会议内容，AI 纪要生成后将自动显示。') + '</p>';
+    } else {
+      sumEl.innerHTML = currentSummaryJson ? renderSummaryJson(currentSummaryJson) : renderMd(currentSummary);
+    }
   }
   renderNotesSection();
   applySpeakerFilterToTranscript();
@@ -1199,7 +1234,8 @@ function renderNotesSection() {
       const s = allSentences[a.idx];
       loc = `<button type="button" class="ts-chip" data-sec="${s.start / 1000}" data-idx="${a.idx}" title="跳到锚定的原句">${fmtTs(s.start)}</button>`;
     }
-    return `<div class="note-item" data-id="${escapeHtml(n.id)}">${loc}<span class="note-text">${escapeHtml(n.text)}</span><span class="note-ops"><button type="button" class="mini" data-act="edit">改</button><button type="button" class="mini" data-act="del">删</button></span></div>`;
+    const star = n.important ? '<span class="important-star" title="AI 纪要重点">★</span>' : '';
+    return `<div class="note-item" data-id="${escapeHtml(n.id)}">${loc}<span class="note-text">${star}${escapeHtml(n.text)}</span><span class="note-ops"><button type="button" class="mini" data-act="edit">改</button><button type="button" class="mini" data-act="del">删</button></span></div>`;
   }).join('') || '<p class="notes-empty">还没有笔记。在「原文」里把鼠标移到某句上点 ✎ 写锚定笔记，或点右上「＋ 写笔记」写全局笔记。笔记独立保存，重新整理不会丢。</p>';
 }
 
@@ -1246,6 +1282,7 @@ function openNoteModal(idx, note) {
     anchorEl.textContent = '全局笔记（不锚定具体句子）';
   }
   document.getElementById('note-text').value = note ? note.text : '';
+  document.getElementById('note-important').checked = !!note?.important;
   document.getElementById('note-delete').classList.toggle('hidden', !note);
   document.getElementById('note-hint').textContent = '';
   openModal(noteModal, { focus: '#note-text' });
@@ -1261,13 +1298,14 @@ document.getElementById('note-save').addEventListener('click', async () => {
   hint.textContent = '';
   try {
     let r;
+    const important = document.getElementById('note-important').checked;
     if (noteModalCtx.mode === 'edit') {
       r = await fetch(`/api/meetings/${meetingId}/notes/${encodeURIComponent(noteModalCtx.note.id)}`, {
         method: 'PUT', headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({ text })
+        body: JSON.stringify({ text, important })
       });
     } else {
-      const body = { text };
+      const body = { text, important };
       if (noteModalCtx.idx != null) body.anchor = { type: 'sentence', idx: noteModalCtx.idx };
       r = await fetch(`/api/meetings/${meetingId}/notes`, {
         method: 'POST', headers: {'Content-Type': 'application/json'},
@@ -1922,7 +1960,75 @@ function updateLiveDraftBanner() {
   }
 }
 
+let segmentPoll;
+let segmentLoad = 0;
+const segmentList = document.getElementById('segment-list');
+async function loadSegments() {
+  const sequence = ++segmentLoad;
+  clearTimeout(segmentPoll);
+  try {
+    const res = await fetch('/api/meetings/' + meetingId + '/live-segments', { cache: 'no-store' });
+    if (!res.ok) throw new Error();
+    const data = await res.json();
+    if (sequence !== segmentLoad || !document.getElementById('tab-segments').classList.contains('active')) return;
+    detailSegments = data.segments;
+    updateCopyMinutesButtons();
+    const canRetry = !data.running && !isProcessingStatus(currentStatus);
+    const html = data.segments.map(row => segmentMarkup(row, canRetry)).join('');
+    const empty = currentStatus === 'live_recording' ? '正在记录，首段小结生成后会出现在这里。'
+      : '本场会议没有保存分段小结。';
+    const content = html || '<p class="empty-state">' + empty + '</p>';
+    if (content !== segmentList.dataset.rendered) {
+      segmentList.innerHTML = content;
+      segmentList.dataset.rendered = content;
+      doSearch(document.getElementById('search-input').value);
+    }
+    if (data.running || currentStatus === 'live_recording' || (isProcessingStatus(currentStatus) && data.segments.some(r => r.status !== 'ready'))) segmentPoll = setTimeout(loadSegments, 4000);
+  } catch {
+    if (sequence === segmentLoad) {
+      segmentList.textContent = '暂时无法读取实时纪要，请重新打开此页签。';
+      delete segmentList.dataset.rendered;
+    }
+  }
+}
+segmentList.addEventListener('click', async e => {
+  const mark = e.target.closest('[data-start]');
+  if (mark) {
+    const sec = Number(mark.dataset.start) / 1000;
+    seekToSec(sec);
+    if (allSentences.length) jumpToSentence(findSentenceIdxAt(sec), false);
+    return;
+  }
+  const button = e.target.closest('[data-retry]');
+  if (!button) return;
+  button.disabled = true;
+  try {
+    const resp = await fetch('/api/meetings/' + meetingId + '/live-segments/' + button.dataset.retry + '/retry', { method: 'POST' });
+    if (!resp.ok) throw new Error((await resp.json()).detail);
+    await loadSegments();
+  } catch (err) {
+    showToast(err.message || '补生成失败，请稍后重试', 'error');
+  } finally {
+    button.disabled = false;
+  }
+});
+
 function updateMeetingMeta(meta) {
+  const warning = document.getElementById('recording-warning');
+  const notices = [];
+  if (meta.live_interrupted) notices.push('录制意外中断，已恢复上次暂存的录音。');
+  if (meta.live_text_missing) notices.push('录音已保存，未能恢复文字，请重试识别。');
+  else if (meta.refinement_warning) notices.push(meta.refinement_warning + '，当前使用实时字幕，可在更多操作中重试识别。');
+  const gaps = meta.recording_gaps || [];
+  if (meta.status === 'live_recording' && meta.live_disconnected) {
+    notices.push('连接中断，当前未录制。正在等待重连。');
+  } else if (gaps.length) {
+    notices.push('录制中断记录：' + gaps.map(g => segmentClock(g.start_ms) +
+      (g.end_ms == null ? ' 后未恢复' : '（约 ' + g.seconds + ' 秒）')).join('、'));
+  }
+  if (meta.status === 'error' && meta.error) notices.push(meta.error);
+  warning.textContent = notices.join(' ');
+  warning.classList.toggle('hidden', !notices.length);
   const duration = meta.duration_ms
     ? `${Math.floor(meta.duration_ms / 60000)}分${Math.floor((meta.duration_ms % 60000) / 1000)}秒`
     : '--';
@@ -2009,6 +2115,7 @@ async function load() {
     currentSummary = data.summary || '';
     currentSummaryJson = data.summary_json || null;
     meetingTemplate = meta.template || '';
+    document.querySelector('[data-tab="segments"]').classList.toggle('hidden', meta.source !== 'live');
 
     // D10: 仅当会议存在音频文件时挂载 audio src，避免无音频会议触发 404
     const hasAudio = !!(meta.audio_wav || meta.audio_file);
@@ -2031,6 +2138,7 @@ async function load() {
       pwEl.classList.add('hidden');
     }
     currentStatus = meta.status;
+    missingTranscript = !!meta.live_text_missing;
     liveMinutesDraft = !!meta.live_minutes_draft;
     meetingLoaded = true;
     setMeetingTitle(meta.title);
@@ -2039,12 +2147,15 @@ async function load() {
     updateLiveDraftBanner();
     const retryBtn = document.getElementById('retry-btn');
     const processing = PROCESSING_STATUSES;
-    if (!processing.includes(meta.status)) {
+    if (!processing.includes(meta.status) && !missingTranscript) {
       retryBtn.classList.remove('hidden');
       retryBtn.textContent = meta.status === 'asr_done' ? '开始整理'
         : (meta.status === 'done' ? '重新整理' : '重试 LLM');
     }
-    if (meta.status === 'error' || meta.live_refined === false) resumeBtn.classList.remove('hidden');
+    if (meta.status === 'error' || (!isProcessingStatus(meta.status) && (meta.live_refined === false || meta.refinement_warning))) {
+      resumeBtn.classList.remove('hidden');
+      if (meta.refinement_warning) resumeBtn.textContent = '重试二次识别';
+    }
     if (bodyEl) bodyEl.removeAttribute('aria-busy');
     // D14: 主数据到达后立即渲染，不再被慢接口 /templates、/notes、/topics 阻塞首屏
     renderAll();

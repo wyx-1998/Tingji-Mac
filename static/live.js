@@ -5,6 +5,8 @@ let proc = null;
 let meetingId = null;
 let timerInterval = null;
 let startTime = 0;
+let sentSamples = 0;
+const recordedMs = () => Math.floor(sentSamples / 16);
 let stopFallbackTimer = null;  // B6: stop 后等不到 final 的兜底跳转
 
 // 断线续录与代次状态：断线不跳走，自动重连，服务端宽限期内复用同一引擎无缝续录
@@ -40,8 +42,7 @@ const savedCaptureMode = (() => {
 })();
 let captureMode = hasNativeAudio ? (savedCaptureMode || "both") : "mic";
 let usingNativeCapture = false;
-let latestLiveMinutes = null;
-let liveMinutesVersion = 0;
+const liveSegments = new Map();
 let liveSentenceCount = 0;
 let hasSentAudio = false;
 let unreadLines = 0;
@@ -136,13 +137,7 @@ function updateMeters(sysPeak, micPeak) {
 }
 
 function updateLiveActionButtons() {
-  const hasMinutes = !!(latestLiveMinutes && (
-    latestLiveMinutes.summary ||
-    (latestLiveMinutes.key_points && latestLiveMinutes.key_points.length) ||
-    (latestLiveMinutes.decisions && latestLiveMinutes.decisions.length) ||
-    (latestLiveMinutes.action_items && latestLiveMinutes.action_items.length) ||
-    (latestLiveMinutes.open_questions && latestLiveMinutes.open_questions.length)
-  ));
+  const hasMinutes = [...liveSegments.values()].some(row => row.status === "ready");
   const hasLines = liveSentenceCount > 0;
   const copyMin = $("live-copy-minutes-btn");
   const copyMinNotes = $("live-copy-minutes-notes-btn");
@@ -156,7 +151,7 @@ function updateLiveActionButtons() {
       : "复制实时纪要（含速记）";
   }
   if (copyLines) copyLines.disabled = !hasLines;
-  if (refreshBtn) refreshBtn.disabled = !(ws && ws.readyState === WebSocket.OPEN && isRecordingActive());
+  if (refreshBtn) refreshBtn.disabled = !(ws && ws.readyState === WebSocket.OPEN && !disconnected && isRecordingActive());
 }
 
 // 原生 macOS 采集器回调（100ms 一次 16kHz Int16 PCM Base64 + 双路电平）
@@ -188,7 +183,7 @@ window.__onNativeAudioChunk = (b64, sysPeak, micPeak, attemptId) => {
   const sp = Number(sysPeak || 0);
   const mp = Number(micPeak || 0);
   updateMeters(sp, mp);
-  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  if (disconnected || !ws || ws.readyState !== WebSocket.OPEN) return;
   try {
     ws.send(JSON.stringify({
       action: "audio_levels",
@@ -202,6 +197,7 @@ window.__onNativeAudioChunk = (b64, sysPeak, micPeak, attemptId) => {
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
   hasSentAudio = true;
   ws.send(bytes.buffer);
+  sentSamples += bytes.byteLength / 2;
 };
 
 window.__onNativeAudioError = (msg, needsScreenPerm, attemptId) => {
@@ -303,17 +299,19 @@ async function syncPendingLiveNotes(onlyId) {
     item.error = "";
     renderLiveNotes();
     const prefix = item.ts ? `[${item.ts}] ` : "";
-    const payloadText = `${prefix}${item.text}`.slice(0, 2000);
+    const payloadText = prefix.length + item.text.length <= 2000 ? prefix + item.text : item.text;
     try {
-      const r = await fetch(`/api/meetings/${meetingId}/notes`, {
-        method: "POST",
+      const path = "/api/meetings/" + meetingId + "/notes" + (item.remoteId ? "/" + item.remoteId : "");
+      const r = await fetch(path, {
+        method: item.remoteId ? "PUT" : "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: payloadText, anchor: null }),
+        body: JSON.stringify({ text: payloadText, anchor: null, important: item.important }),
       });
       if (!r.ok) {
         const err = await r.json().catch(() => ({}));
         throw new Error(err.detail || `HTTP ${r.status}`);
       }
+      item.remoteId = (await r.json()).note.id;
       item.status = "synced";
       item.error = "";
     } catch (e) {
@@ -343,17 +341,37 @@ function renderLiveNotes() {
       ? `<button class="mini note-retry" type="button" data-note-retry="${n.id}">重试</button>`
       : "";
     return `<div class="live-note-chip${failed ? " is-failed" : ""}" title="${escapeHtml(n.error || "")}">` +
+      `<button class="note-star" type="button" aria-pressed="${n.important}" data-mark="${n.id}" aria-label="标记重点，供会后 AI 纪要参考" title="星标内容将供会后 AI 纪要参考" ${n.status === "sending" ? "disabled" : ""}>${n.important ? "★" : "☆"}</button>` +
       `<span class="ts">${escapeHtml(n.ts || "速记")}</span>` +
       `<span class="note-body">${escapeHtml(n.text)}</span>` +
       `${stateLabel ? `<span class="note-state">${escapeHtml(stateLabel)}</span>` : ""}` +
       `${retryBtn}</div>`;
   }).join("");
+  box.querySelectorAll("[data-mark]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const item = liveNotesQueue.find(n => n.id === Number(btn.dataset.mark));
+      item.important = !item.important;
+      item.status = "pending";
+      renderLiveNotes();
+      syncPendingLiveNotes(item.id);
+    });
+  });
   box.querySelectorAll("[data-note-retry]").forEach(btn => {
     btn.addEventListener("click", () => syncPendingLiveNotes(Number(btn.dataset.noteRetry)));
   });
   box.scrollTop = box.scrollHeight;
   updateLiveActionButtons();
 }
+
+function setImportant(on) {
+  $("note-important").setAttribute("aria-pressed", String(on));
+  $("note-important").textContent = on ? "★" : "☆";
+  $("live-note-input").placeholder = on ? "重点速记，供会后 AI 纪要参考…" : "个人速记，点星标记重点…";
+}
+$("note-important").addEventListener("click", () => {
+  setImportant($("note-important").getAttribute("aria-pressed") !== "true");
+  $("live-note-input").focus();
+});
 
 function addLiveNote() {
   const input = $("live-note-input");
@@ -364,8 +382,10 @@ function addLiveNote() {
     showToast("单条速记最多 2000 字", "error");
     return;
   }
-  const ts = startTime ? formatTimer(Date.now() - startTime) : "";
-  liveNotesQueue.push({ id: nextNoteSeq++, ts, text, status: "pending", error: "" });
+  const ts = startTime ? formatTimer(recordedMs()) : "";
+  const important = $("note-important").getAttribute("aria-pressed") === "true";
+  liveNotesQueue.push({ id: nextNoteSeq++, ts, text, important, status: "pending", error: "" });
+  setImportant(false);
   input.value = "";
   renderLiveNotes();
   syncPendingLiveNotes();
@@ -513,85 +533,59 @@ if ($("live-scroll-bottom-btn")) {
   $("live-scroll-bottom-btn").addEventListener("click", () => scrollLinesToBottom(true));
 }
 
-function formatLiveClock(sec) {
-  const s = Math.max(0, Math.floor(Number(sec) || 0));
-  const h = Math.floor(s / 3600);
-  const m = Math.floor((s % 3600) / 60);
-  const r = s % 60;
-  const pad = (n) => String(n).padStart(2, "0");
-  return h > 0 ? `${h}:${pad(m)}:${pad(r)}` : `${m}:${pad(r)}`;
-}
+const intervalSelect = $("segment-interval");
+try {
+  const saved = localStorage.getItem("yaji.live.interval");
+  if (["0", "1", "3", "5"].includes(saved)) intervalSelect.value = saved;
+} catch {}
+intervalSelect.addEventListener("change", () => {
+  try { localStorage.setItem("yaji.live.interval", intervalSelect.value); } catch {}
+  if (!disconnected && ws?.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ action: "interval", interval: Number(intervalSelect.value) }));
+  }
+});
 
-// L10: 单一纪要状态出口（仅显示在「实时纪要」栏头，避免重复与压住收音按钮）
 function setLiveMinutesMeta(text, isUpdating = false) {
   const badge = $("live-minutes-badge");
-  if (!badge) return;
-  badge.textContent = text || "自动滚动提炼";
-  badge.title = text || "";
+  badge.textContent = text;
+  badge.title = text;
   badge.classList.toggle("updating", !!isUpdating);
 }
 
-function renderLiveMinutes(data, version, updatedAt) {
-  latestLiveMinutes = data;
-  if (version) liveMinutesVersion = version;
+function renderLiveSegments(rows) {
+  for (const row of rows) liveSegments.set(row.id, row);
+  const all = [...liveSegments.values()].sort((a, b) => b.id - a.id);
+  if (!all.length) return;
   const body = $("live-minutes-body");
-  if (!body) return;
-  if (!data) return;
-
-  const renderList = (title, items, isAction = false) => {
-    if (!items || !items.length) return "";
-    const lis = items.map(item => {
-      const text = typeof item === "string" ? item : (item.text || "");
-      const tsArr = (typeof item === "object" && Array.isArray(item.ts)) ? item.ts.slice(0, 2) : [];
-      const tsHtml = tsArr.map(t => `<span class="lm-ts">${formatLiveClock(t)}</span>`).join("");
-      const marker = isAction ? `<span class="lm-chk" aria-hidden="true"></span>` : `<span class="lm-dash" aria-hidden="true"></span>`;
-      return `<li>${marker}<span>${escapeHtml(text)}${tsHtml}</span></li>`;
-    }).join("");
-    return `<div class="lm-sec-row"><span class="lm-eyebrow">${title}</span><ul class="lm-items">${lis}</ul></div>`;
-  };
-
-  let html = "";
-  if (data.summary) {
-    const verLabel = liveMinutesVersion ? `第 ${liveMinutesVersion} 版` : "自动提炼";
-    html += `<div class="lm-summary-box"><div class="lm-box-head"><span class="lm-eyebrow">核心进展</span><span class="lm-eyebrow-meta">${verLabel}${updatedAt ? ` · ${updatedAt}` : ""}</span></div><p class="lm-summary-p">${escapeHtml(data.summary)}</p></div>`;
-  }
-  html += renderList("核心要点", data.key_points, false);
-  html += renderList("已定结论", data.decisions, false);
-  html += renderList("待办事项", data.action_items, true);
-  html += renderList("待确认问题", data.open_questions, false);
-
-  if (!html) {
-    html = `<div class="live-placeholder compact">暂未提炼出结构化要点，继续发言将自动更新…</div>`;
-  }
-  body.innerHTML = html;
-
-  const verText = liveMinutesVersion ? `第 ${liveMinutesVersion} 版` : "已更新";
-  const timeText = updatedAt ? ` · ${updatedAt}` : "";
-  setLiveMinutesMeta(`${verText}${timeText}`, false);
+  const scroll = $("live-minutes-scroll");
+  const prev = scroll.scrollHeight;
+  const offset = scroll.scrollTop;
+  body.innerHTML = all.map(row => segmentMarkup(row)).join("");
+  if (offset > 30) scroll.scrollTop = offset + scroll.scrollHeight - prev;
+  const ready = all.filter(row => row.status === "ready").length;
+  const busy = all.some(row => row.status === "generating");
+  setLiveMinutesMeta(busy ? "正在小结…" : ready + " 段已生成", busy);
   updateLiveActionButtons();
 }
 
-// P0-13: 默认「复制实时纪要」不含个人会中速记，需显式选择含速记入口
+$("live-minutes-body").addEventListener("click", ev => {
+  const btn = ev.target.closest("[data-start]");
+  if (!btn) return;
+  const lines = [...document.querySelectorAll("#live-lines li[data-start]")];
+  const target = lines.find(el => Number(el.dataset.start) >= Number(btn.dataset.start)) || lines.at(-1);
+  if (!target) return;
+  target.scrollIntoView({ block: "center" });
+  target.classList.add("segment-target");
+  setTimeout(() => target.classList.remove("segment-target"), 1600);
+});
+
 function buildLiveMinutesMarkdown(includeNotes = false) {
-  if (!latestLiveMinutes && (!includeNotes || !liveNotesQueue.length)) return "";
+  const ready = [...liveSegments.values()].filter(row => row.status === "ready").sort((a, b) => a.id - b.id);
+  if (!ready.length && (!includeNotes || !liveNotesQueue.length)) return "";
   const title = ($("live-title")?.value || defaultLiveTitle()).trim();
-  const lines = [`# ${title}（实时纪要）`];
-  if (latestLiveMinutes) {
-    if (latestLiveMinutes.summary) {
-      lines.push("", "## 当前进展", latestLiveMinutes.summary);
-    }
-    const addSec = (h, arr, prefix) => {
-      if (!arr || !arr.length) return;
-      lines.push("", `## ${h}`);
-      for (const item of arr) {
-        const text = typeof item === "string" ? item : (item.text || "");
-        if (text) lines.push(`${prefix}${text}`);
-      }
-    };
-    addSec("核心要点", latestLiveMinutes.key_points, "- ");
-    addSec("已定结论", latestLiveMinutes.decisions, "- ");
-    addSec("待办事项", latestLiveMinutes.action_items, "- [ ] ");
-    addSec("待确认问题", latestLiveMinutes.open_questions, "- ");
+  const lines = ["# " + title + "（实时纪要）"];
+  for (const row of ready) {
+    lines.push("", "## " + segmentRange(row) + "  " + row.topic, ...row.points.map(text => "- " + text));
   }
   if (includeNotes && liveNotesQueue.length) {
     lines.push("", "## 会中速记");
@@ -646,7 +640,11 @@ function formatTimer(ms) {
 
 function updateTimer() {
   if (!startTime) return;
-  $("live-timer").textContent = formatTimer(Date.now() - startTime);
+  $("live-timer").textContent = formatTimer(recordedMs());
+  const range = $("recording-range");
+  const lastEnd = [...liveSegments.values()].at(-1)?.end_ms || 0;
+  range.textContent = disconnected ? "已断线 · 当前未录制" : segmentClock(lastEnd) + " – " + segmentClock(recordedMs()) + "　正在记录";
+  range.classList.remove("hidden");
 }
 
 function resolveLiveSpeakerLabel(spkKey, fallback) {
@@ -698,10 +696,11 @@ function appendSentence(s) {
 
   const li = document.createElement("li");
   li.className = "live-line";
+  li.dataset.start = String(Number(s.start) || 0);
   // P1-06: 优先用服务端原句 start 毫秒，重连恢复时时间轴不漂移
   const tsStr = (typeof s.start === "number" && isFinite(s.start))
     ? formatTimer(s.start)
-    : (startTime ? formatTimer(Date.now() - startTime) : "");
+    : (startTime ? formatTimer(recordedMs()) : "");
   const hasSpk = s.spk !== undefined && s.spk !== null && (s.spk_label || s.spk !== 0 || Object.keys(liveSpeakerDefaults).length > 0);
   let spkHtml = "";
   if (hasSpk) {
@@ -783,15 +782,12 @@ function attachWsHandlers(sock) {
       appendSentence(d);
     } else if (d.type === "partial") {
       updatePartial(d.text);
-    } else if (d.type === "live_minutes") {
-      renderLiveMinutes(d.data, d.version, d.updated_at);
+    } else if (d.type === "live_segments") {
+      renderLiveSegments(d.segments || []);
+    } else if (d.type === "checkpoint") {
+      $("checkpoint-warning").classList.toggle("hidden", !d.failed);
     } else if (d.type === "live_minutes_status") {
-      if (d.status === "error") {
-        setLiveMinutesMeta("暂未更新", false);
-        showLiveError(d.message || "实时纪要暂未更新");
-      } else {
-        setLiveMinutesMeta(d.message || "", d.status === "updating");
-      }
+      setLiveMinutesMeta(d.message || "");
     } else if (d.type === "speakers") {
       liveSpeakerNames = Object.assign({}, d.names || {});
       refreshLiveSpeakerBadges();
@@ -802,6 +798,8 @@ function attachWsHandlers(sock) {
       clearLiveError();
       const recAct = $("live-rec-active");
       if (recAct) recAct.classList.remove("disconnected");
+      sentSamples = (d.duration_ms || 0) * 16;
+      updateTimer();
       setStatus("已重连，继续实时记录…");
       liveSpeakerNames = Object.assign({}, d.speaker_names || {});
       liveSpeakerDefaults = {};
@@ -811,20 +809,27 @@ function attachWsHandlers(sock) {
       unreadLines = 0;
       updateJumpBottomBtn();
       (d.sentences || []).forEach(appendSentence);
-      if (d.live_minutes) {
-        renderLiveMinutes(d.live_minutes, d.minutes_version, d.minutes_updated_at);
-      }
+      renderLiveSegments(d.segments || []);
+      $("checkpoint-warning").classList.toggle("hidden", !d.checkpoint_failed);
+      ws.send(JSON.stringify({ action: "interval", interval: Number(intervalSelect.value) }));
       updateLiveActionButtons();
       syncPendingLiveNotes();
       if (pendingStop) {
         pendingStop = false;
-        stop();
+        ws.send(JSON.stringify({ action: "stop" }));
+        setStatus("正在保存录音…");
+        scheduleStopFallback();
       }
     } else if (d.type === "final") {
       if (stopFallbackTimer) { clearTimeout(stopFallbackTimer); stopFallbackTimer = null; }
       setStatus("保存完成，正在跳转…");
       location.href = stopNavigateUrl || `/m/${d.meeting_id}`;
     } else if (d.type === "error") {
+      if (disconnected && d.code === "live_busy") {
+        setStatus("旧连接尚未释放，正在重连 · 当前未录制", "warn");
+        sock.close();
+        return;
+      }
       // L11: 错误独立展示在错误横幅，不被「正在停止并保存…」覆盖
       showLiveError(d.message || "实时服务返回错误");
       if ($("live-stop").classList.contains("hidden")) {
@@ -844,6 +849,7 @@ function attachWsHandlers(sock) {
   sock.onclose = () => {
     if (sock !== ws) return;
     updateLiveActionButtons();
+    if (pendingStop) { scheduleReconnect(); return; }
     if (stopping) return;
     if (meetingId && !$("live-stop").classList.contains("hidden")) {
       // P0-05: 若在重连握手成功（onopen）但尚未收到 resumed 前再次断开，继续调度下一轮退避重连
@@ -875,10 +881,10 @@ function enterReconnect() {
 }
 
 function scheduleReconnect() {
-  if (!disconnected || stopping) return;
+  if (!disconnected || (stopping && !pendingStop)) return;
   if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
   if (Date.now() - disconnectAt > RECONNECT_MAX_MS) {
-    setStatus("重连超时，已录制内容已自动保存，正在跳转详情页…", "warn");
+    setStatus("重连超时，正在前往详情页查看保存状态…", "warn");
     cleanupAudio(false);
     location.href = `/m/${meetingId}`;
     return;
@@ -904,9 +910,9 @@ function resetSessionForNewStart(isFreshAfterPrev) {
   clearLiveError();
   showPermBanner("", false);
   setTitleSaveHint("", false);
-  setLiveMinutesMeta("自动滚动提炼", false);
-  latestLiveMinutes = null;
-  liveMinutesVersion = 0;
+  setLiveMinutesMeta("等待发言");
+  liveSegments.clear();
+  $("checkpoint-warning").classList.add("hidden");
   liveSentenceCount = 0;
   hasSentAudio = false;
   unreadLines = 0;
@@ -914,11 +920,13 @@ function resetSessionForNewStart(isFreshAfterPrev) {
   liveSpeakerDefaults = {};
   updateJumpBottomBtn();
   startTime = 0;
+  sentSamples = 0;
   $("live-timer").textContent = "00:00";
+  $("recording-range").classList.add("hidden");
   const ul = $("live-lines");
   if (ul) ul.innerHTML = '<li class="live-placeholder compact">正在准备实时字幕…</li>';
   const body = $("live-minutes-body");
-  if (body) body.innerHTML = '<div class="live-placeholder compact">开录约 20 秒起自动滚动提炼核心进展、结论与待办</div>';
+  if (body) body.innerHTML = '<div class="live-placeholder compact">按时间段记录讨论过程，结束后统一生成 AI 纪要。</div>';
   const cnt = $("live-lines-count");
   if (cnt) { cnt.textContent = "0"; cnt.classList.add("hidden"); }
   // 若是同一页面上一次失败/结束后的全新开录，清理旧会话已同步速记；首次开录前的速记保留待同步
@@ -955,7 +963,7 @@ async function start() {
     const r = await fetch("/api/live/start", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ title }),
+      body: JSON.stringify({ title, interval: Number(intervalSelect.value) }),
     });
     const data = await r.json().catch(() => null);
     if (!r.ok || !data || !data.meeting_id) {
@@ -1040,7 +1048,7 @@ async function start() {
     proc = audioCtx.createScriptProcessor(4096, 1, 1);
     let lastMeterAt = 0;
     proc.onaudioprocess = (e) => {
-      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      if (disconnected || !ws || ws.readyState !== WebSocket.OPEN) return;
       const floats = e.inputBuffer.getChannelData(0);
 
       const now = Date.now();
@@ -1075,6 +1083,7 @@ async function start() {
       }
       hasSentAudio = true;
       ws.send(out.buffer);
+      sentSamples += out.length;
     };
     src.connect(proc);
     proc.connect(audioCtx.destination);
@@ -1123,16 +1132,29 @@ async function stop(navigateAfterUrl) {
   setStatus("正在停止并保存…");
   updateLiveActionButtons();
 
-  await syncMeetingTitle();
-  if (ws && ws.readyState === WebSocket.OPEN) {
+  // 交付录音前确认排队中的速记，避免最后一次星标和停录请求顺序反转。
+  await Promise.race([
+    Promise.all([syncMeetingTitle(), syncPendingLiveNotes()]),
+    new Promise(resolve => setTimeout(resolve, 1500))
+  ]);
+  const deadline = performance.now() + 1200;
+  while (liveNotesQueue.some(note => note.status === "sending") && performance.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 40));
+  }
+  if (!disconnected && ws && ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify({ action: "stop" }));
-  } else if (disconnected) {
+  } else {
+    if (!disconnected) enterReconnect();
     pendingStop = true;
     if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
-    tryReconnect();
+    if (!ws || ws.readyState !== WebSocket.OPEN) tryReconnect();
   }
   cleanupAudio(true);
 
+  if (!pendingStop) scheduleStopFallback();
+}
+
+function scheduleStopFallback() {
   // B6: 若服务端不回 type:'final'（崩了/超时），8s 后跳目标页，避免永久卡住
   if (stopFallbackTimer) clearTimeout(stopFallbackTimer);
   stopFallbackTimer = setTimeout(() => {
@@ -1158,7 +1180,7 @@ if (backLink) {
 }
 
 window.addEventListener("beforeunload", () => {
-  if (!stopping && ws && ws.readyState === WebSocket.OPEN) {
+  if (!stopping && !disconnected && ws && ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify({ action: "stop" }));
   }
   cleanupAudio(true);

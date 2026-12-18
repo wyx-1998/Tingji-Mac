@@ -477,6 +477,29 @@ final class TingjiServiceManager: ObservableObject {
 
 // MARK: - Embedded Native Main Window (WKWebView)
 
+// 在原生鼠标事件中起拖，避免网页异步回调到达时按下事件已经结束。
+@MainActor
+private final class MeetingWindow: NSWindow {
+    var dragRegion: (left: CGFloat, right: CGFloat, width: CGFloat)?
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .leftMouseDown, let r = dragRegion, let view = contentView,
+           abs(view.bounds.width - r.width) < 2 {
+            let point = view.convert(event.locationInWindow, from: nil)
+            let top = view.isFlipped ? point.y : view.bounds.height - point.y
+            if top >= 0, top < 30, point.x >= max(80, r.left), point.x < r.right {
+                if event.clickCount == 2 {
+                    performZoom(nil)
+                } else if event.clickCount == 1 {
+                    performDrag(with: event)
+                }
+                return
+            }
+        }
+        super.sendEvent(event)
+    }
+}
+
 enum MainWindowMode {
     case companion  // 腾讯会议右侧伴生窄栏（396px 贴右 + 置顶）
     case full       // 会后宽屏双栏复盘（1220x820 居中）
@@ -607,7 +630,7 @@ final class TingjiMainWindowController: NSObject, NSWindowDelegate, WKNavigation
         }
 
         let rect = NSRect(x: 0, y: 0, width: 1200, height: 800)
-        let win = NSWindow(
+        let win = MeetingWindow(
             contentRect: rect,
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
@@ -631,7 +654,7 @@ final class TingjiMainWindowController: NSObject, NSWindowDelegate, WKNavigation
         userContent.add(self, name: "tingjiAudio")
         userContent.add(self, name: "tingjiWindow")
         let bridgeScript = WKUserScript(
-            source: "window.__tingjiNativeAudio = true; window.__tingjiFrameless = true;",
+            source: "window.__tingjiNativeAudio = true; window.__tingjiFrameless = true; window.__yajiNativeDrag = true;",
             injectionTime: .atDocumentStart,
             forMainFrameOnly: true
         )
@@ -739,10 +762,11 @@ final class TingjiMainWindowController: NSObject, NSWindowDelegate, WKNavigation
 
         if message.name == "tingjiWindow" {
             switch action {
-            case "startDrag":
-                // P1-12: 仅单击拖动窗口，避免抢占双击缩放
-                if let ev = NSApp.currentEvent, ev.type == .leftMouseDown, ev.clickCount == 1 {
-                    window?.performDrag(with: ev)
+            case "dragRegion":
+                if let win = window as? MeetingWindow,
+                   let left = body["left"] as? Double, let right = body["right"] as? Double,
+                   let width = body["width"] as? Double {
+                    win.dragRegion = (CGFloat(left), CGFloat(right), CGFloat(width))
                 }
             case "doubleClickTitlebar":
                 window?.performZoom(nil)

@@ -1,10 +1,13 @@
 import asyncio
+import logging
 import time
 import uuid
 from datetime import datetime
 from typing import Optional
 
-from app import asr, audio, llm, storage
+from app import asr, audio, live_checkpoint, live_minutes, llm, storage
+
+log = logging.getLogger(__name__)
 
 _tasks: dict[str, dict] = {}
 # 每场会议当前主整理/管线任务归属，防止重复并发任务互相覆盖终态（P0-08）
@@ -346,15 +349,19 @@ async def _run_summarize(task_id, meeting_id, cfg) -> None:
     update(task_id, status="llm_summarizing", step="正在生成纪要", progress=ASR_REAL_END)
     data = storage.get_meeting(meeting_id)
     processed = (data.get("processed") or "").strip() if data else ""
-    if not processed and data and data.get("raw") and data["raw"].get("sentences"):
+    if data and (not processed or data["meta"].get("source") == "live") and (data.get("raw") or {}).get("sentences"):
         # 允许先于整篇润色直接基于带说话人的 raw.json 优先生成终版 AI 纪要，不让长会议润色卡住纪要
         processed = llm.format_chunk(data["raw"]["sentences"])
     meta = (data.get("meta") or {}) if data else {}
     ctx = meta.get("meeting_context") or ""
     hint = _resolve_template_hint(meta.get("template") or "")
-    loop = asyncio.get_running_loop()
+    highlights = [n["text"] for n in storage.load_notes(meeting_id)
+                  if n.get("important") is True and n.get("text")]
     t0 = time.time()
-    result = await loop.run_in_executor(None, llm.summarize, processed, cfg.llm, _log_cb(meeting_id), ctx, hint)
+    result = await asyncio.to_thread(llm.summarize, processed, cfg.llm, _log_cb(meeting_id),
+                                     ctx, hint, highlights=highlights)
+    if not result or (isinstance(result, dict) and not llm.has_summary_content(result)):
+        raise ValueError("模型未返回有效的正式纪要，请重试")
     if not is_current_meeting_task(meeting_id, task_id):
         return
     if isinstance(result, dict):
@@ -434,6 +441,9 @@ async def retry_llm(meeting_id: str, cfg, task_id: Optional[str] = None, *, reus
     # 优先级优化：先出「终版 AI 纪要」，再补「议题时间轴」与「分段逐字稿润色」，
     # 避免长会议 7-15 段逐字稿润色阻塞用户查看终版纪要；内网/本机模型严格串行防排队雪崩。
     try:
+        if live_minutes.running(meeting_id) and not reuse_summary:
+            storage.update_meta(meeting_id, status="llm_summarizing")
+            update(task_id, status="llm_summarizing", step="等待当前小结完成")
         async def _safe_topics():
             try:
                 await _run_topics(task_id, meeting_id, cfg)
@@ -441,6 +451,7 @@ async def retry_llm(meeting_id: str, cfg, task_id: Optional[str] = None, *, reus
                 # 议题分段是渐进增强：失败不拖垮整理结果
                 append_log(meeting_id, "warn", f"议题时间轴生成出错（不影响纪要）：{e}")
 
+        await live_minutes.finish_current(meeting_id)
         serial = llm.is_serial_llm(getattr(cfg, "llm", None) if cfg is not None else None)
         if reuse_summary or serial:
             if reuse_summary:
@@ -456,6 +467,9 @@ async def retry_llm(meeting_id: str, cfg, task_id: Optional[str] = None, *, reus
         if not is_current_meeting_task(meeting_id, task_id):
             update(task_id, status="done", progress=100, step="已被更新任务替代")
             return task_id
+        # 先发布终稿，长时间逐字稿润色前优先补最近收尾片段。
+        if live_minutes.kick(meeting_id, getattr(cfg, "llm", None), newest_only=True):
+            await live_minutes.finish_current(meeting_id)
         await _run_polish(task_id, meeting_id, cfg)
 
         if not is_current_meeting_task(meeting_id, task_id):
@@ -472,6 +486,8 @@ async def retry_llm(meeting_id: str, cfg, task_id: Optional[str] = None, *, reus
     finally:
         _parallel_topic_tasks.discard(task_id)
         release_meeting_task(meeting_id, task_id)
+        if is_current_meeting_task(meeting_id, task_id):
+            live_minutes.kick(meeting_id, getattr(cfg, "llm", None))
     return task_id
 
 
@@ -508,12 +524,10 @@ async def finalize_live(meeting_id: str, result: dict, pcm: bytes, sample_rate: 
     fallback stays on disk and the meeting still lands on asr_done.
     """
     t0 = time.time()
-    fname = storage.save_live_audio(meeting_id, pcm, sample_rate)
+    fname = await asyncio.to_thread(storage.save_live_audio, meeting_id, pcm, sample_rate)
     duration_ms = (len(pcm) // 2) * 1000 // sample_rate
 
-    # Fallback raw.json from the streaming engine. Its sentences all carry
-    # spk=0 and estimated timestamps — B12: don't derive spk_count from a set
-    # of zeros, that would wrongly report 1 speaker.
+    # 会中说话人是临时分组，二次识别前暂不推断参会人数。
     sentences = result.get("sentences") or []
     storage.save_raw(meeting_id, {
         "text": "".join(s.get("text", "") for s in sentences),
@@ -527,8 +541,9 @@ async def finalize_live(meeting_id: str, result: dict, pcm: bytes, sample_rate: 
         audio_wav=fname,
         duration_ms=duration_ms,
         spk_count=0,
-        live_refined=False,
+        live_refined=False, live_saving=False, live_disconnected=False, checkpoint_failed=False,
     )
+    live_checkpoint.clear(meeting_id)
     _record_timing(meeting_id, "live", time.time() - t0)
     append_log(meeting_id, "info",
                f"实时记录已保存（{duration_ms / 1000:.0f}s，流式 {len(sentences)} 句），正在后台进行二次识别…")
@@ -546,6 +561,20 @@ _live_refine_tasks: set = set()
 # slow devices are legit; the timeout only catches pathological native stalls.
 _REFINE_TIMEOUT_FLOOR = 2700.0   # 45min: cold load ~4min + slow-device margin
 _REFINE_TIMEOUT_CAP = 7200.0     # 2h: even CPU gets there; beyond that it's hung
+
+
+async def _use_streaming_fallback(mid, cfg, tid, reason):
+    data = storage.get_meeting(mid)
+    if not data:
+        return
+    has_text = bool((data.get("raw") or {}).get("sentences"))
+    storage.update_meta(mid, status="asr_done", live_refined=False,
+                        refinement_warning=reason, error=None if has_text else reason, live_text_missing=not has_text)
+    if getattr(cfg, "llm", None) is not None and has_text:
+        append_log(mid, "warn", "改用已保存的实时字幕生成纪要，可稍后重试二次识别")
+        await retry_llm(mid, cfg, task_id=tid)
+    else:
+        update(tid, status="error", error=reason, step=reason)
 
 
 async def _refine_live(meeting_id: str, fname: str, duration_ms: int, cfg,
@@ -585,13 +614,12 @@ async def _refine_live(meeting_id: str, fname: str, duration_ms: int, cfg,
         asr.clear_busy()  # worker thread never comes back; reset the phantom flag
         append_log(meeting_id, "error",
                    f"实时离线二次识别超时（>{timeout:.0f}s），已保留实时识别结果；可点「恢复任务」重试")
-        update(task_id, status="error", error="二次识别超时", step="二次识别超时")
-        storage.update_meta(meeting_id, status="asr_done")
+        await _use_streaming_fallback(meeting_id, cfg, task_id, "二次识别超时")
         return
     except Exception as e:
+        log.exception("实时离线二次识别失败")
         append_log(meeting_id, "warn", f"实时离线二次识别失败：{e}，已保留实时识别结果")
-        update(task_id, status="error", error=str(e), step="二次识别失败")
-        storage.update_meta(meeting_id, status="asr_done")
+        await _use_streaming_fallback(meeting_id, cfg, task_id, "二次识别失败")
         return
 
     try:
@@ -615,7 +643,8 @@ async def _refine_live(meeting_id: str, fname: str, duration_ms: int, cfg,
             append_log(meeting_id, "warn",
                        f"二次识别未检出语音，已保留实时识别兜底稿（{len(existing_sents)} 句）")
         storage.update_meta(meeting_id, status="asr_done",
-                            spk_count=spk_count, live_refined=True)
+                            spk_count=spk_count, live_refined=True, live_text_missing=False, error=None,
+                            refinement_warning="二次识别未检出语音" if existing_sents and not refined_sents else None)
         _record_timing(meeting_id, "live_asr", time.time() - t0)
     except Exception as e:
         append_log(meeting_id, "warn", f"二次识别结果保存失败：{e}，已保留实时识别结果")
@@ -641,6 +670,10 @@ async def recover_live(meeting_id: str, cfg, task_id: Optional[str] = None) -> s
     """
     if task_id is None:
         task_id = register_task(meeting_id)["task_id"]
+    meta = storage.get_meeting_meta(meeting_id) or {}
+    if (storage.meeting_dir(meeting_id) / "audio_live.wav").exists():
+        await _refine_live(meeting_id, "audio_live.wav", meta.get("duration_ms") or 0, cfg, task_id)
+        return task_id
     await run_pipeline(meeting_id, cfg, task_id)
     data = storage.get_meeting(meeting_id)
     if data and (data.get("meta") or {}).get("status") == "asr_done":

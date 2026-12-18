@@ -267,6 +267,14 @@ def get_meeting(meeting_id: str) -> dict | None:
     }
 
 
+def load_json(meeting_id: str, name: str):
+    return _read_json(meeting_dir(meeting_id) / name)
+
+
+def save_json(meeting_id: str, name: str, value) -> None:
+    _atomic_write_text(meeting_dir(meeting_id) / name, json.dumps(value, ensure_ascii=False))
+
+
 def save_raw(meeting_id: str, raw: dict) -> None:
     _atomic_write_text(
         DATA_DIR / meeting_id / "raw.json",

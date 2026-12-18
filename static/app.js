@@ -260,7 +260,7 @@ function updateHistoryProgress(data) {
     const latest = byId.get(m.id);
     if (!latest) continue;
     if (!isProcessingStatus(m.status) && m.status === latest.status) continue;
-    for (const key of ['status', 'duration_ms', 'spk_count', 'summary_ready', 'live_minutes_draft', 'polish_progress']) {
+    for (const key of ['status', 'duration_ms', 'spk_count', 'summary_ready', 'live_minutes_draft', 'live_saving', 'live_text_missing', 'live_disconnected', 'refinement_warning', 'checkpoint_failed', 'live_interrupted', 'recording_gaps', 'polish_progress']) {
       m[key] = latest[key];
     }
     const row = rows.get(m.id);

@@ -1283,3 +1283,38 @@ def test_zero_audio_abort_and_disconnect_cleans_ghost_meeting(client, monkeypatc
         _recv_until_ready(ws)
     assert storage.get_meeting(mid2) is None
     assert mid2 not in main._live_sessions
+
+
+def test_live_disconnected_status_and_resumed_segment(client, monkeypatch):
+    created, final = _ws_fakes(monkeypatch)
+    fake = mock.Mock(return_value={"topic": "进度", "points": ["项目进度讨论"]})
+    monkeypatch.setattr(main.llm, "summarize_segment", fake)
+    mid = storage.create_live_meeting("断线分段")
+    path = f"/api/meetings/{mid}"
+    with client.websocket_connect(f"/ws/realtime/{mid}") as ws:
+        _recv_until_ready(ws)
+        ws.send_bytes(bytes(32000))
+        assert ws.receive_json()["type"] == "sentence"
+        ws.send_json({"action": "refresh_minutes"})
+        for state in ["pending", "generating", "ready"]:
+            message = ws.receive_json()
+            assert message["type"] == "live_segments" and message["segments"][0]["status"] == state
+        assert not storage.get_meeting(mid)["summary_json"]
+    _wait_for(lambda: main._live_sessions[mid]["grace_task"] is not None)
+    assert client.get(path + "?meta_only=true").json()["meta"]["live_disconnected"]
+    assert client.get("/api/meetings").json()[0]["live_disconnected"]
+    assert (storage.meeting_dir(mid) / ".live.pcm").stat().st_size == 32000
+    with client.websocket_connect(f"/ws/realtime/{mid}") as ws:
+        d = ws.receive_json()
+        assert d["type"] == "resumed" and len(d["segments"]) == 1
+        assert d["segments"][0]["topic"] == "进度"
+        meta = storage.get_meeting_meta(mid)
+        assert not meta["live_disconnected"] and meta["recording_gaps"][0]["end_ms"] is not None
+        ws.send_bytes(bytes(32000))
+        assert ws.receive_json()["type"] == "sentence"
+        ws.send_json({"action": "stop"})
+        assert ws.receive_json()["type"] == "final"
+    segments = client.get(path + "/live-segments").json()["segments"]
+    assert len(segments) == 2 and segments[-1]["start_ms"] == 1000
+    assert len(created) == 1 and final == [(mid, 64000)]
+    assert fake.call_count == 1

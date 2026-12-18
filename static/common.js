@@ -71,12 +71,21 @@ function statusLabel(s) {
 
 // 进度分母是全部分段，分子包含已保留原文的段，不将当前请求计为已处理。
 function meetingStatus(m) {
+  if (m.status === 'live_recording') {
+    if (m.live_saving) return { label: '正在保存录音', detail: '', style: 'pending' };
+    if (m.live_disconnected) return { label: '录制中断', detail: '等待重连，当前未录制', style: 'error' };
+    return { label: '录制中', detail: m.checkpoint_failed ? '录音暂存失败' : '', style: 'live_recording' };
+  }
   const polishing = m.status === 'llm_polishing';
   const ready = (polishing || m.status === 'llm_topics') && m.summary_ready && !m.live_minutes_draft;
   const p = m.polish_progress;
   let label = statusLabel(m.status);
   if (polishing && p?.total > 0) label += ` ${p.completed}/${p.total}`;
   const notes = ready ? [label] : [];
+  if (m.live_text_missing) return { label: '录音已保存', detail: '转写失败，请重试识别', style: 'error' };
+  if (m.refinement_warning) notes.push('使用实时字幕');
+  if (m.live_interrupted) notes.push('已恢复中断前录音');
+  else if (m.recording_gaps?.length) notes.push('录制曾中断');
   if ((polishing || m.status === 'done') && p?.retained > 0) {
     notes.push(`${p.retained} 段保留原文`);
   }
@@ -484,8 +493,25 @@ function renameMeetingDialog(id, currentTitle) {
       postWindow('syncState');
     }
 
-    // 顶栏空白区域拖拽移动原生窗口 + 双击缩放
+    // macOS 只把空白区范围同步给原生窗口，由窗口直接处理鼠标按下和双击。
+    if (window.__yajiNativeDrag && hasWebKitWin) {
+      const bar = document.querySelector('.top-chrome');
+      const right = bar?.querySelector('.chrome-right');
+      const brand = bar?.querySelector('.brand');
+      if (right) {
+        const update = () => postWindow('dragRegion', {
+          left: Math.max(80, brand?.getBoundingClientRect().right || 0),
+          right: right.getBoundingClientRect().left,
+          width: window.innerWidth
+        });
+        const resize = new ResizeObserver(update);
+        [bar, right, brand].filter(Boolean).forEach(el => resize.observe(el));
+        update();
+      }
+    }
+    // Windows 及旧版 macOS 窗口保留消息桥接。
     document.querySelectorAll('.top-chrome').forEach(bar => {
+      if (window.__yajiNativeDrag && hasWebKitWin) return;
       bar.addEventListener('mousedown', (e) => {
         if (!isNativeWindow || e.button !== 0 || e.detail > 1) return;
         if (e.target.closest('button, a, input, select, .chrome-menu, .chrome-popover')) return;
@@ -535,3 +561,26 @@ function renameMeetingDialog(id, currentTitle) {
     });
   });
 })();
+
+// 实时页和详情页共用同一份按录音时间排列的片段。
+function segmentClock(ms) {
+  const secs = Math.max(0, Math.floor(ms / 1000));
+  const two = v => String(v).padStart(2, '0');
+  const hours = Math.floor(secs / 3600);
+  return (hours ? hours + ':' : '') + two(Math.floor(secs / 60) % 60) + ':' + two(secs % 60);
+}
+
+function segmentRange(row) {
+  return segmentClock(row.start_ms) + ' – ' + segmentClock(row.end_ms);
+}
+
+function segmentMarkup(row, canRetry = false) {
+  const ready = row.status === 'ready';
+  const title = ready ? row.topic : row.status === 'generating' ? '正在生成小结…'
+    : row.status === 'failed' ? '小结暂未生成，已保留字幕' : '等待生成小结';
+  const retry = !ready && canRetry ? '<button type="button" class="mini" data-retry="' + Number(row.id) + '">补生成</button>' : '';
+  const items = ready ? '<ul>' + row.points.map(p => '<li>' + escapeHtml(p) + '</li>').join('') + '</ul>' : '';
+  return '<section class="segment-row"><div class="segment-heading">' +
+    '<button type="button" class="segment-time" title="定位这段发言" data-start="' + Number(row.start_ms) + '">' +
+    segmentRange(row) + '</button><strong>' + escapeHtml(title) + '</strong>' + retry + '</div>' + items + '</section>';
+}
