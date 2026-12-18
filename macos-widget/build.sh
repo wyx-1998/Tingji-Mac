@@ -4,18 +4,27 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 APP_NAME="伢记"
+BUNDLE_ID="local.yaji.meeting"
 BUILD_DIR="$SCRIPT_DIR/build"
 APP_BUNDLE="$BUILD_DIR/${APP_NAME}.app"
 CONTENTS="$APP_BUNDLE/Contents"
 MACOS_DIR="$CONTENTS/MacOS"
 RESOURCES_DIR="$CONTENTS/Resources"
 
-echo "[1/4] 清理旧构建产物..."
-rm -rf "$BUILD_DIR"
+# 日常安装、复用签名、保护正在运行的应用均由同一安装程序处理。
+if [[ $# == 0 ]]; then
+  python="$PROJECT_DIR/.venv/bin/python"
+  [[ -x "$python" ]] || python=python3
+  exec "$python" -I -B "$SCRIPT_DIR/install.py" --source
+fi
+# 以下入口仅构建临时模板，绝不安装到用户目录。
+[[ $# == 1 && ( "$1" == --source-template || "$1" == --portable-template ) ]] || exit 2
+ARCH="$(uname -m)"
+echo "[1/4] 准备构建桌面组件..."
+rm -rf "$APP_BUNDLE"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
 echo "[2/4] 编译原生 Swift 应用..."
-ARCH="$(uname -m)"
 if [ "$ARCH" = "arm64" ]; then
   SWIFT_TARGET="arm64-apple-macos13.0"
 else
@@ -63,7 +72,7 @@ cat > "$CONTENTS/Info.plist" <<EOF
   <key>CFBundleIconFile</key>
   <string>AppIcon</string>
   <key>CFBundleIdentifier</key>
-  <string>local.yaji.meeting</string>
+  <string>${BUNDLE_ID}</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleName</key>
@@ -91,31 +100,15 @@ cat > "$CONTENTS/Info.plist" <<EOF
     <key>NSAllowsLocalNetworking</key>
     <true/>
   </dict>
-  <key>TingjiProjectDir</key>
-  <string>${PROJECT_DIR}</string>
 </dict>
 </plist>
 EOF
 
-# 本地 ad-hoc 签名，减少系统安全拦截
-if ! codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null 2>&1; then
-  echo "警告：codesign 签名失败，应用可能无法正常触发系统权限弹窗" >&2
+if [[ "$1" == --portable-template ]]; then
+  /usr/bin/plutil -insert YajiStandalone -bool true "$CONTENTS/Info.plist"
+else
+  /usr/bin/plutil -insert TingjiProjectDir -string "$PROJECT_DIR" "$CONTENTS/Info.plist"
 fi
-
-# 原子替换安装到 /Applications（若无权限则安装到 ~/Applications）
-INSTALL_DIR="/Applications"
-if [ ! -w "$INSTALL_DIR" ]; then
-  INSTALL_DIR="$HOME/Applications"
-  mkdir -p "$INSTALL_DIR"
-fi
-
-STAGE_APP="$INSTALL_DIR/.${APP_NAME}.app.new"
-DEST_APP="$INSTALL_DIR/${APP_NAME}.app"
-rm -rf "$STAGE_APP"
-cp -R "$APP_BUNDLE" "$STAGE_APP"
-rm -rf "$DEST_APP"
-mv "$STAGE_APP" "$DEST_APP"
-
-echo "构建并安装完成："
-echo "  构建副本: $APP_BUNDLE"
-echo "  已安装至: $DEST_APP"
+# 安装前校验模板完整性，只有通过校验的模板才可使用本机证书签名。
+/usr/bin/codesign --force --sign - "$APP_BUNDLE"
+/usr/bin/codesign --verify --strict --deep "$APP_BUNDLE"

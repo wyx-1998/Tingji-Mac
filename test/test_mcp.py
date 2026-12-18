@@ -188,3 +188,9 @@ def test_mcp_stdio_subprocess_end_to_end(tmp_path):
     assert listed["total"] == 1 and listed["meetings"][0]["id"] == mid
     summary_md = lines[3]["result"]["contents"][0]["text"]
     assert "采用零依赖本地 stdio MCP" in summary_md
+
+
+def test_mcp_uses_running_python_for_portable_runtime(tmp_path):
+    from app.main import _mcp_python_path
+
+    assert _mcp_python_path(tmp_path) == sys.executable

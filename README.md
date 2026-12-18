@@ -12,11 +12,9 @@
 > - **建筑发丝线 UI 规范 + 浅/深色自适应**：原生壳 30px / 浏览器 38px 锁死单顶栏（防触控板回弹分离）、二级发丝线极简排版、次要工具收拢进右上角 `···` 菜单；默认「复制纪要」严格仅含会议纪要（个人笔记走独立含笔记入口）；首页支持历史会议实时检索；Apple Silicon MPS 实时流式预热与 WKWebView 16kHz 自动重采样
 > - **本地 MCP 外部 AI 接入（零依赖 stdio）**：支持 Claude Desktop、Cursor、Antigravity、Codex 等外部 AI 直接读取本机会议列表、跨会全文检索、全景纪要/参会人统计/议题时间轴、逐字稿分页切片与聚合待办，并支持按需开启轻度写回（打标签 / 重命名说话人 / 追加笔记）与个人笔记隔离开关；首页「设置 → AI 接入」可一键复制 JSON / TOML 配置，**无需启动 8000 服务即可查询**
 >
-> **一键编译安装 macOS 客户端（`伢记.app`）**：
-> ```bash
-> bash macos-widget/build.sh
-> open "/Applications/伢记.app"
-> ```
+> **macOS 客户端**  ·  [安装、升级与录音授权](#macos-更新与录音授权)
+>
+> 收到可信的 Mac 独立安装包后，解压并打开 `安装伢记.app`。如果目前正在录音或整理会议，请等处理结束后再安装。使用源码的用户可运行 `bash macos-widget/build.sh`。
 >
 > **Windows 10/11 64 位** · [下载最新一键安装包](https://github.com/wyx-1998/yaji-meeting/releases/latest) · [安装与升级指南](docs/windows-guide.md)
 >
@@ -159,6 +157,36 @@ crontab -l | { cat; echo '17 * * * * cd /path/to/Tingji && .venv/bin/python scri
 - **回收端**：Linux glibc 的 `free()` 配合 `malloc_trim(0)` 会把页**真正还给操作系统**（外加 `torch.cuda.empty_cache()` 还 GPU 显存）；macOS 的 malloc free 之后**不主动还页**，`ps` RSS 几乎不掉，但内存其实空出来了能被本进程复用。所以 Mac 上数字看着不动，实际进程内部已经可用。
 
 判定"卸载有没有生效"别看 Mac 的 RSS 数字，看「设置 → 服务」的模型状态字段，或日志里的 `FunASR models unloaded (idle)`。
+
+## macOS 更新与录音授权
+
+### 安装或更新桌面应用
+
+1. 确认会议已经保存、后台整理已经结束，再从伢记菜单选择「停止服务并退出桌面组件」。安装器发现伢记仍在运行时会停止安装，不会替你结束录音。
+2. 解压与 Mac 芯片和系统版本匹配的安装包，双击 `安装伢记.app`。独立版自带 Python、转写依赖、FFmpeg 和 ffprobe。首次转写需要联网下载语音模型。
+3. 阅读提示并选择「同意并安装」。首次配置时，安装器会在这台 Mac 上为当前登录用户生成本地证书，向系统申请仅用于代码签名的用户级信任。请核对系统提示，私钥保存在登录钥匙串，不会上传或随安装包分发。
+4. 打开伢记，按需允许麦克风与系统音频录制。首次从临时签名切换到固定签名时，系统可能再次询问。后续升级会核对并复用原签名，减少重复授权。系统仍可要求重新确认。详见 [Apple 对应用签名身份的说明](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements/)。
+
+本地构建的安装器未使用 Developer ID 签名或公证。请只使用可信来源的内部安装包。如 macOS 阻止打开，请联系提供者核实来源及兼容性，参阅 [Apple 的应用安全提示](https://support.apple.com/zh-cn/102445)。
+
+### 安装位置与历史会议
+
+- 全新独立安装默认使用 `~/Applications/伢记.app`。已有当前用户安装的 `/Applications/伢记.app` 时可原地升级。
+- 独立版的运行环境放在 `~/Library/Application Support/YajiMeeting/runtime`。全新安装的配置与数据默认在其上一级目录。**从源码版原地升级后仍沿用原项目的数据位置，请保留原项目目录。**
+- 每台 Mac 的每个登录用户单独保存自己的签名。重装时请保留登录钥匙串中的证书、私钥和 `~/Library/Application Support/YajiMeeting/signing.json`。该文件仅含证书指纹和配置状态。若原证书不可用、签名不匹配或取消授权，安装器会保留原应用。取消首次系统确认后，可重开安装器继续。
+
+### 使用源码或构建独立安装包
+
+源码版在项目根目录运行 `bash macos-widget/build.sh`，首次创建本机签名需在终端确认。已有签名时脚本会自动复用。首次安装也可以用 `security find-identity -v -p codesigning` 查找可用的开发者证书，再运行 `YAJI_SIGN_IDENTITY="证书的 40 位指纹" bash macos-widget/build.sh`。只更新源码版网页时刷新页面即可，后端代码在下次重启服务后生效。
+
+制作独立安装包需要 Xcode 命令行工具、[uv](https://docs.astral.sh/uv/reference/cli/#uv-python-install) 和适配目标架构的 FFmpeg 与 ffprobe。在项目根目录运行以下命令。
+
+```bash
+uv python install 3.11 --no-bin
+"$(uv python find --managed-python 3.11)" -I -B scripts/macos/package_installer.py
+```
+
+打包脚本默认从 PATH 查找音频工具，也可在最后附加 `--ffmpeg-dir 工具目录`。产物写入 `dist/installer/YajiMeeting-Setup-<版本>-macOS-<架构>.zip`。每个架构需单独构建。请核对打包日志中的最低系统版本，部分 Homebrew 音频库会提高这一要求。打包本身不会安装应用或创建本机证书。
 
 ## 项目状态（v0.8.2）
 

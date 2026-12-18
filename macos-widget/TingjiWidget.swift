@@ -76,8 +76,20 @@ final class TingjiServiceManager: ObservableObject {
         URL(fileURLWithPath: projectDir).appendingPathComponent("logs/tingji.out")
     }
 
-    private var venvUvicornPath: String {
-        URL(fileURLWithPath: projectDir).appendingPathComponent(".venv/bin/uvicorn").path
+    // 独立安装包只更新 runtime，配置、模型和会议仍保存在原数据目录。
+    nonisolated private static var packagedRuntime: URL? {
+        guard Bundle.main.object(forInfoDictionaryKey: "YajiStandalone") as? Bool == true else {
+            return nil
+        }
+        return FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/YajiMeeting/runtime")
+    }
+
+    private var serverExecutablePath: String {
+        if let runtime = Self.packagedRuntime {
+            return runtime.appendingPathComponent("python/bin/python3.11").path
+        }
+        return URL(fileURLWithPath: projectDir).appendingPathComponent(".venv/bin/uvicorn").path
     }
 
     func startPolling() {
@@ -141,7 +153,7 @@ final class TingjiServiceManager: ObservableObject {
         lastMessage = nil
 
         let projectDir = self.projectDir
-        let uvicornPath = self.venvUvicornPath
+        let uvicornPath = self.serverExecutablePath
         let pidURL = self.pidFileURL
         let logURL = self.logFileURL
         let currentEndpoint = self.endpoint
@@ -354,12 +366,15 @@ final class TingjiServiceManager: ObservableObject {
         endpoint: ServerEndpoint
     ) -> Result<Int32, SpawnError> {
         let fm = FileManager.default
+        let runtime = packagedRuntime
         guard fm.isExecutableFile(atPath: uvicornPath) else {
-            return .failure(SpawnError(message: "未找到 .venv 环境，请先在项目目录执行 ./run.sh"))
+            let message = runtime == nil ? "未找到 .venv 环境，请先在项目目录执行 ./run.sh"
+                                         : "伢记运行环境不完整，请重新运行安装器。"
+            return .failure(SpawnError(message: message))
         }
 
         let configURL = URL(fileURLWithPath: projectDir).appendingPathComponent("config.yaml")
-        let exampleURL = URL(fileURLWithPath: projectDir).appendingPathComponent("config.yaml.example")
+        let exampleURL = (runtime ?? URL(fileURLWithPath: projectDir)).appendingPathComponent("config.yaml.example")
         if !fm.fileExists(atPath: configURL.path), fm.fileExists(atPath: exampleURL.path) {
             try? fm.copyItem(at: exampleURL, to: configURL)
         }
@@ -370,23 +385,32 @@ final class TingjiServiceManager: ObservableObject {
             fm.createFile(atPath: logURL.path, contents: Data())
         }
 
-        var sslArgs = ""
+        var args = [uvicornPath]
+        var environment = ProcessInfo.processInfo.environment
+        if let runtime {
+            args += ["-I", "-B", "-m", "uvicorn", "--app-dir", runtime.path]
+            environment["PATH"] = runtime.appendingPathComponent("bin").path + ":/usr/bin:/bin:/usr/sbin:/sbin"
+            environment["YAJI_CONFIG"] = configURL.path
+            if fm.fileExists(atPath: projectDir + "/.env") {
+                args += ["--env-file", projectDir + "/.env"]
+            }
+        } else {
+            let path = environment["PATH"] ?? ""
+            environment["PATH"] = "/opt/homebrew/bin:/usr/local/bin:\(NSHomeDirectory())/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin:\(path)"
+        }
+        args += ["app.main:app", "--host", endpoint.host, "--port", String(endpoint.port), "--workers", "1"]
         if endpoint.scheme == "https" {
             let certPath = URL(fileURLWithPath: projectDir).appendingPathComponent("certs/cert.pem").path
             let keyPath = URL(fileURLWithPath: projectDir).appendingPathComponent("certs/key.pem").path
             if fm.fileExists(atPath: certPath) && fm.fileExists(atPath: keyPath) {
-                sslArgs = " --ssl-keyfile \"\(keyPath)\" --ssl-certfile \"\(certPath)\""
+                args += ["--ssl-keyfile", keyPath, "--ssl-certfile", certPath]
             }
         }
 
-        let home = NSHomeDirectory()
-        let fullPath = "/opt/homebrew/bin:/usr/local/bin:\(home)/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-        let escapedDir = projectDir.replacingOccurrences(of: "\"", with: "\\\"")
+        // 以独立参数传递路径和配置值，兼容中文、空格及特殊字符。
         let cmd = """
-        export PATH="\(fullPath):$PATH"
-        cd "\(escapedDir)" || exit 1
-        if [ -f .env ]; then set -a; source .env; set +a; fi
-        nohup .venv/bin/uvicorn app.main:app --host "\(endpoint.host)" --port \(endpoint.port) --workers 1\(sslArgs) >> logs/tingji.out 2>&1 < /dev/null &
+        if [ "$0" = "source" ] && [ -f .env ]; then set -a; source .env; set +a; fi
+        /usr/bin/nohup "$@" >> logs/tingji.out 2>&1 < /dev/null &
         PID=$!
         echo "$PID" > logs/tingji.pid
         echo "$PID"
@@ -394,7 +418,9 @@ final class TingjiServiceManager: ObservableObject {
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/bin/bash")
-        proc.arguments = ["-c", cmd]
+        proc.currentDirectoryURL = URL(fileURLWithPath: projectDir)
+        proc.environment = environment
+        proc.arguments = ["-c", cmd, runtime == nil ? "source" : "standalone"] + args
         let pipe = Pipe()
         proc.standardOutput = pipe
         proc.standardError = pipe
